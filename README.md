@@ -63,8 +63,9 @@ Google sign-in is blocked inside embedded WebViews
 
 ## Install
 
-**APK:** signed APKs will be attached to GitHub Releases. Until the first
-release is published, build it yourself (below) — it takes one script. Updates install **over** the old version —
+**APK:** download the signed APK from the
+[latest GitHub Release](https://github.com/shafayet099/znode/releases/latest),
+or build it yourself (below) — it takes one script. Updates install **over** the old version —
 never uninstall first, or slot logins are lost. Keep the same signing key
 across your own builds for the same reason.
 
