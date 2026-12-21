@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320">
+  <rect width="1200" height="320" rx="24" fill="#0B0B10"/>
+  <rect x="70" y="70" width="180" height="180" rx="36" fill="#000000" stroke="#262633" stroke-width="2"/>
+  <path d="M105 115 H215 L130 205 H215" fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="square" stroke-linejoin="miter"/>
+  <circle cx="212" cy="160" r="14" fill="#2B3BFF"/>
+  <text x="300" y="150" font-family="Arial, Helvetica, sans-serif" font-size="84" font-weight="700" fill="#FFFFFF">znode</text>
+  <circle cx="560" cy="128" r="13" fill="#2B3BFF"/>
+  <text x="302" y="205" font-family="Arial, Helvetica, sans-serif" font-size="30" fill="#A7A7B3">Up to 6 Muse agents. One app. Teamwork built in.</text>
+  <text x="302" y="248" font-family="Arial, Helvetica, sans-serif" font-size="22" fill="#8C9AFF">Free and open source · Android · No server · No paywall</text>
+</svg>

@@ -1,4 +1,6 @@
-# znode ●
+![znode](docs/assets/banner.svg)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Android](https://img.shields.io/badge/Android-9%2B-2B3BFF.svg)](#install) [![Free](https://img.shields.io/badge/price-free%20forever-2B3BFF.svg)](#features)
 
 **znode** is a free, open-source Android app that keeps up to **6 Muse
 accounts** signed in at the same time — each in its own isolated slot — and
@@ -61,8 +63,8 @@ Google sign-in is blocked inside embedded WebViews
 
 ## Install
 
-Download the APK from the GitHub Release (when published) or build it
-yourself (below), then sideload it. Updates install **over** the old version —
+**APK:** signed APKs will be attached to GitHub Releases. Until the first
+release is published, build it yourself (below) — it takes one script. Updates install **over** the old version —
 never uninstall first, or slot logins are lost. Keep the same signing key
 across your own builds for the same reason.
 
@@ -96,6 +98,10 @@ Binary artwork (logo/launcher PNGs) is stored base64-encoded under
 - [docs/TEAM-CHAT-DESIGN.md](docs/TEAM-CHAT-DESIGN.md) — team-chat design
 - [docs/RESEARCH.md](docs/RESEARCH.md) — original research/options
 - [CHANGELOG.md](CHANGELOG.md) — version history summary
+- [ROADMAP.md](ROADMAP.md) — what is proven, pending, and planned
+- [PRIVACY.md](PRIVACY.md) — what stays on your phone
+- [CONTRIBUTING.md](CONTRIBUTING.md) — build, test, and send changes
+- [SECURITY.md](SECURITY.md) — reporting sensitive problems
 
 ## License
 
