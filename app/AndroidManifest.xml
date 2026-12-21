@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.shafayat.javrimulti"
+    android:versionCode="27"
+    android:versionName="27.0">
+
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <application
+        android:name=".ZnodeApp"
+        android:label="znode"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:theme="@style/AppTheme"
+        android:usesCleartextTraffic="false"
+        android:allowBackup="false">
+
+        <activity android:name=".MainActivity" android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|fontScale">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity android:name=".Slot1Activity" android:exported="false"
+            android:process=":slot1" android:taskAffinity="com.shafayat.javrimulti.slot1"
+            android:launchMode="singleTask" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|fontScale" />
+        <activity android:name=".Slot2Activity" android:exported="false"
+            android:process=":slot2" android:taskAffinity="com.shafayat.javrimulti.slot2"
+            android:launchMode="singleTask" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|fontScale" />
+        <activity android:name=".Slot3Activity" android:exported="false"
+            android:process=":slot3" android:taskAffinity="com.shafayat.javrimulti.slot3"
+            android:launchMode="singleTask" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|fontScale" />
+        <activity android:name=".Slot4Activity" android:exported="false"
+            android:process=":slot4" android:taskAffinity="com.shafayat.javrimulti.slot4"
+            android:launchMode="singleTask" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|fontScale" />
+        <activity android:name=".Slot5Activity" android:exported="false"
+            android:process=":slot5" android:taskAffinity="com.shafayat.javrimulti.slot5"
+            android:launchMode="singleTask" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|fontScale" />
+        <activity android:name=".Slot6Activity" android:exported="false"
+            android:process=":slot6" android:taskAffinity="com.shafayat.javrimulti.slot6"
+            android:launchMode="singleTask" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|fontScale" />
+        <provider android:name=".ZnodeFileProvider"
+            android:authorities="com.shafayat.javrimulti.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <receiver android:name=".DownloadCancelReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.shafayat.javrimulti.DOWNLOAD_CANCEL" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

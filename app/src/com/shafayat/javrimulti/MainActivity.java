@@ -1,0 +1,2622 @@
+package com.shafayat.javrimulti;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
+import android.os.Bundle;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.text.format.DateUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.CheckBox;
+import android.view.Window;
+import android.view.WindowManager;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.util.ArrayList;
+import java.util.List;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+
+/**
+ * znode v7 shell — layout ideas from Telegram + Discord mobile, original code:
+ *  - Discord-style slim left rail: circular agent avatars, blue pill indicator
+ *    on the active agent, Team node button, About/settings at the bottom.
+ *  - Home = Telegram-style chat list: header + search, folder tabs
+ *    (All / Agents / Team), chat rows with avatar, name, status subtitle,
+ *    time + blue badge, dividers, "Add agent" rows, floating action button.
+ *  - Team = normal-chat team room (see TeamPage).
+ *  - About = settings-style list with profile header.
+ * Main process only. All v6 identity/avatar/diagnostics behavior preserved.
+ */
+public class MainActivity extends Activity implements TeamPage.Host {
+    static final int BG = Theme.BG;
+    static final int CARD = Theme.CARD;
+    static final int MUTED = Theme.MUTED;
+
+    private SlotStore store;
+    private TeamStore teamStore;
+    private TeamPage teamPage;
+
+    private LinearLayout railAgents;
+    private FrameLayout railAbout;
+    private FrameLayout railDownloads;
+    private ScrollView downloadsPage;
+    private LinearLayout downloadsList;
+    private final android.os.Handler downloadsHandler =
+        new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable downloadsPoll = new Runnable() {
+        @Override public void run() {
+            if ("downloads".equals(currentTab)) {
+                refreshDownloads();
+                downloadsHandler.postDelayed(this, 700);
+            }
+        }
+    };
+    private String currentTeamId = TeamStore.DEFAULT_TEAM_ID;
+    private android.app.Dialog editorDialog;
+    private AvatarView editorAvatar;
+    private int editorSlot = 0;
+    private View rootView;
+    private FrameLayout pagesFrame;
+    private View homePage;
+    private View homeHeader;
+    private View homeFolders;
+    private ScrollView homeScroll;
+    private View fabView;
+    private String lastLayoutLog = "";
+    private View teamView;
+    private ScrollView aboutPage;
+    private LinearLayout chatList;
+    private EditText searchInput;
+    private final TextView[] folderTabs = new TextView[3];
+    private String folder = "all"; // all | agents | team
+    private String searchQuery = "";
+    private String currentTab = "slots";
+    private int gallerySlot = 0;
+    private TextView diagnosticsView;
+    private android.widget.Switch usageToggle;
+    private DownloadBubble downloadBubble;
+    private TextView probeStatusView;
+    private boolean usageToggleSyncing = false;
+
+    @Override protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        store = new SlotStore(this);
+        teamStore = new TeamStore(this);
+        teamPage = new TeamPage(this, store, teamStore, this);
+
+        // v15 shell (home collapse forensic rewrite, see BUILD-LOG):
+        // root horizontal [rail fixed | pages weight 1]; each page is a
+        // plain vertical LinearLayout (or ScrollView for About) added to
+        // the pages FrameLayout with explicit MATCH_PARENT params.
+        // No nested frame>column wrappers, no ambiguous params.
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.HORIZONTAL);
+        root.setGravity(Gravity.TOP | Gravity.START);
+        root.setBackgroundColor(BG);
+        rootView = root;
+
+        root.addView(buildRail());
+
+        pagesFrame = new FrameLayout(this);
+        pagesFrame.setLayoutParams(new LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+
+        // v15: pages are NOT all kept in the frame (v12-v14 home
+        // collapsed to a centered header on Shafayat's phone while
+        // team/about looked fine). showPage() swaps exactly ONE page
+        // child into the frame; the FAB overlay stays on top.
+        homePage = buildHomePage();
+        teamView = teamPage.build();
+        aboutPage = buildAboutPage();
+        downloadsPage = buildDownloadsPage();
+
+        // FAB overlays the pages frame; visible only on home.
+        fabView = buildFab();
+        FrameLayout.LayoutParams fabLp =
+            new FrameLayout.LayoutParams(dp(56), dp(56));
+        fabLp.gravity = Gravity.END | Gravity.BOTTOM;
+        fabLp.setMargins(0, 0, dp(16), dp(18));
+        pagesFrame.addView(fabView, fabLp);
+
+        root.addView(pagesFrame);
+        // v20 floating download bubble over home/team/downloads,
+        // above FAB/composer (bottom margin clears both).
+        downloadBubble = DownloadBubble.attach(this, pagesFrame, 88,
+            new DownloadBubble.Host() {
+                @Override public void openDownloadsScreen() {
+                    showPage("downloads");
+                }
+                @Override public void retryDownload(Downloads.Entry e) {
+                    MainActivity.this.retryDownload(e);
+                }
+            });
+        setContentView(root, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT));
+        handleOpenTab(getIntent());
+        showPage(currentTab);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleOpenTab(intent);
+        showPage(currentTab); // v27: actually navigate
+    }
+
+    private void handleOpenTab(Intent intent) {
+        if (intent == null) return;
+        int profileSlot = intent.getIntExtra("openProfile", 0);
+        if (profileSlot >= 1 && profileSlot <= SlotStore.SLOT_COUNT) {
+            intent.removeExtra("openProfile");
+            final int ps = profileSlot;
+            new android.os.Handler(android.os.Looper.getMainLooper())
+                .postDelayed(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        showProfileEditor(ps);
+                    }
+                }, 350);
+        }
+        String tab = intent.getStringExtra("openTab");
+        if (tab != null && (tab.equals("slots") || tab.equals("team")
+                || tab.equals("downloads") || tab.equals("about"))) {
+            currentTab = tab;
+        }
+        if ("team".equals(tab)) {
+            // Returning from a slot during a team job: reopen THAT team.
+            try {
+                JSONObject job = teamStore.pendingJob();
+                if (job != null && job.optString("teamId", "").length() > 0) {
+                    currentTeamId = job.optString("teamId");
+                }
+            } catch (Throwable ignored) { }
+            if (teamPage != null) teamPage.setTeam(currentTeamId);
+        }
+    }
+
+    private FrameLayout.LayoutParams pageParams() {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        return lp;
+    }
+
+    private View buildFab() {
+        FrameLayout fab = new FrameLayout(this);
+        ImageView fabIcon = Icons.view(this, R.drawable.ic_plus, Color.WHITE, 26);
+        FrameLayout.LayoutParams filp = new FrameLayout.LayoutParams(dp(26), dp(26));
+        filp.gravity = Gravity.CENTER;
+        fabIcon.setLayoutParams(filp);
+        fab.addView(fabIcon);
+        fab.setContentDescription("Add agent or create team");
+        GradientDrawable fabBg = new GradientDrawable();
+        fabBg.setShape(GradientDrawable.OVAL);
+        fabBg.setColor(Theme.ACCENT_SOFT);
+        fab.setBackground(ripple(fabBg));
+        fab.setElevation(dp(6));
+        fab.setOnClickListener(v -> {
+            String[] items = {"Add agent", "Create team"};
+            new AlertDialog.Builder(this)
+                .setTitle("znode")
+                .setItems(items, (d, which) -> {
+                    if (which == 0) addAgent();
+                    else createTeamDialog();
+                }).show();
+        });
+        return fab;
+    }
+
+    // ---------- Discord-style left rail ----------
+
+    private View buildRail() {
+        LinearLayout rail = new LinearLayout(this);
+        rail.setOrientation(LinearLayout.VERTICAL);
+        rail.setGravity(Gravity.CENTER_HORIZONTAL);
+        rail.setBackgroundColor(Color.rgb(7, 7, 11)); // near-black, darker than BG
+        rail.setPadding(0, dp(14), 0, dp(12));
+        rail.setLayoutParams(new LinearLayout.LayoutParams(
+            dp(64), LinearLayout.LayoutParams.MATCH_PARENT));
+
+        // znode home mark: EXACT tile asset from Shafayat's supplied logo
+        // (v11 — v10 hand-drew "Z●" text and the dot sat in the wrong place).
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.znode_logo);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        GradientDrawable logoBg = new GradientDrawable();
+        logoBg.setCornerRadius(dp(14));
+        logoBg.setColor(Theme.CARD_TOP);
+        logoBg.setStroke(dp(1), Theme.BORDER);
+        logo.setBackground(ripple(logoBg));
+        logo.setPadding(dp(3), dp(3), dp(3), dp(3));
+        logo.setLayoutParams(new LinearLayout.LayoutParams(dp(46), dp(46)));
+        logo.setContentDescription("znode home");
+        logo.setOnClickListener(v -> showPage("slots"));
+        rail.addView(logo);
+
+        rail.addView(railDivider());
+
+        ScrollView railScroll = new ScrollView(this);
+        railScroll.setVerticalScrollBarEnabled(false);
+        railScroll.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        railAgents = new LinearLayout(this);
+        railAgents.setOrientation(LinearLayout.VERTICAL);
+        railAgents.setGravity(Gravity.CENTER_HORIZONTAL);
+        railAgents.setLayoutParams(new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT));
+        railScroll.addView(railAgents);
+        rail.addView(railScroll);
+
+        rail.addView(railDivider());
+
+        railDownloads = railButton(R.drawable.ic_download_bold, "Downloads");
+        railDownloads.setOnClickListener(v -> showPage("downloads"));
+        rail.addView(railDownloads);
+        railAbout = railButton(R.drawable.ic_settings, "About and settings");
+        railAbout.setOnClickListener(v -> showPage("about"));
+        rail.addView(railAbout);
+        return rail;
+    }
+
+    private View railDivider() {
+        View d = new View(this);
+        d.setBackgroundColor(Theme.BORDER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(30), dp(1));
+        lp.setMargins(0, dp(12), 0, dp(12));
+        d.setLayoutParams(lp);
+        return d;
+    }
+
+    private FrameLayout railButton(int iconRes, String desc) {
+        FrameLayout t = new FrameLayout(this);
+        ImageView iv = Icons.view(this, iconRes, MUTED, 22);
+        iv.setTag("icon");
+        FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(22), dp(22));
+        ilp.gravity = Gravity.CENTER;
+        iv.setLayoutParams(ilp);
+        t.addView(iv);
+        t.setContentDescription(desc);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        lp.setMargins(0, dp(4), 0, dp(4));
+        t.setLayoutParams(lp);
+        return t;
+    }
+
+    private void styleRailButton(FrameLayout t, boolean active) {
+        View iv = t.findViewWithTag("icon");
+        if (iv instanceof ImageView) Icons.tint((ImageView) iv,
+            active ? Color.WHITE : MUTED);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(active ? Theme.ACCENT_SOFT : Theme.CARD);
+        if (!active) bg.setStroke(dp(1), Theme.BORDER);
+        t.setBackground(ripple(bg));
+    }
+
+    /** Most recently opened slot = "active agent" for the rail pill. */
+    private int activeSlot() {
+        int best = 0;
+        long bestTs = 0;
+        for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+            long ts = store.lastOpened(s);
+            if (ts > bestTs) { bestTs = ts; best = s; }
+        }
+        return best;
+    }
+
+    private void buildRailAgents() {
+        if (railAgents == null) return;
+        railAgents.removeAllViews();
+        int active = activeSlot();
+        int connected = 0;
+        // v9 rail: ONLY connected agents, growing as agents connect
+        // (javri+furi+add = 3 circles now; a third agent makes 4), plus
+        // an add-slot + button while a free slot remains (max 6 total).
+        // No numbered empty-slot circles.
+        for (int slot = 1; slot <= SlotStore.SLOT_COUNT; slot++) {
+            if (!store.isNamedAgent(slot)) continue;
+            connected++;
+            final int s = slot;
+            FrameLayout cell = new FrameLayout(this);
+            cell.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(62)));
+            View pill = new View(this);
+            GradientDrawable pillBg = new GradientDrawable();
+            pillBg.setCornerRadius(dp(3));
+            pillBg.setColor(Color.WHITE);
+            pill.setBackground(pillBg);
+            FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
+                dp(4), dp(s == active ? 34 : 10));
+            plp.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
+            pill.setLayoutParams(plp);
+            cell.addView(pill);
+            AvatarView avatar = new AvatarView(this);
+            avatar.setAgent(store.avatarBitmap(s), store.name(s), s,
+                store.color(s), isRecent(s));
+            // v18: weekly usage ring + % pill (Settings toggle, default on).
+            avatar.setUsage(UsageStore.get(this, s).percent,
+                UsageStore.showRings(this));
+            FrameLayout.LayoutParams alp = new FrameLayout.LayoutParams(dp(46), dp(46));
+            alp.gravity = Gravity.CENTER;
+            avatar.setLayoutParams(alp);
+            avatar.setClickable(true);
+            avatar.setBackground(ripple(ovalMask()));
+            avatar.setOnClickListener(v -> openSlot(s, null));
+            avatar.setOnLongClickListener(v -> { showProfileEditor(s); return true; });
+            cell.addView(avatar);
+            railAgents.addView(cell);
+        }
+        if (connected < SlotStore.SLOT_COUNT) {
+            FrameLayout cell = new FrameLayout(this);
+            cell.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(58)));
+            FrameLayout add = new FrameLayout(this);
+            ImageView addIcon = Icons.view(this, R.drawable.ic_plus,
+                Theme.ACCENT_LIGHT, 22);
+            FrameLayout.LayoutParams ailp = new FrameLayout.LayoutParams(dp(22), dp(22));
+            ailp.gravity = Gravity.CENTER;
+            addIcon.setLayoutParams(ailp);
+            add.addView(addIcon);
+            add.setContentDescription("Add agent slot");
+            GradientDrawable abg = new GradientDrawable();
+            abg.setShape(GradientDrawable.OVAL);
+            abg.setColor(Theme.CARD);
+            abg.setStroke(dp(1), Theme.BORDER);
+            add.setBackground(ripple(abg));
+            FrameLayout.LayoutParams alp = new FrameLayout.LayoutParams(dp(46), dp(46));
+            alp.gravity = Gravity.CENTER;
+            add.setLayoutParams(alp);
+            add.setOnClickListener(v -> addAgent());
+            cell.addView(add);
+            railAgents.addView(cell);
+        }
+        if (railAbout != null) styleRailButton(railAbout, "about".equals(currentTab));
+        if (railDownloads != null) {
+            styleRailButton(railDownloads, "downloads".equals(currentTab));
+        }
+    }
+
+    private GradientDrawable ovalMask() {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(Color.TRANSPARENT);
+        return d;
+    }
+
+    private void addAgent() {
+        for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+            if (isEmptySlot(s)) { openSlot(s, null); return; }
+        }
+        TopToast.show(this, "All 6 slots are connected", false);
+    }
+
+    private boolean isRecent(int slot) {
+        // "online" only for identified agents (v8): a slot merely opened
+        // onto the login page must not show online.
+        long opened = store.lastOpened(slot);
+        return store.isNamedAgent(slot) && opened > 0
+            && System.currentTimeMillis() - opened < 30L * 60 * 1000;
+    }
+
+    private boolean isEmptySlot(int slot) {
+        // Empty = no identified agent yet, even if the slot was opened
+        // before (login page). Such rows stay "Add agent".
+        return !store.isNamedAgent(slot);
+    }
+
+    // ---------- Telegram-style home (chat list) ----------
+
+    private View buildHomePage() {
+        // v15 simplest possible home: ONE full-screen ScrollView whose
+        // single column stacks header -> search -> folders -> chatList,
+        // all WRAP_CONTENT, NO weights and NO inner ScrollView anywhere.
+        // Nothing can collapse or center: the column starts at the top
+        // of the scroll viewport and grows downward.
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.TOP | Gravity.START);
+        col.setBackgroundColor(BG);
+        col.setLayoutParams(new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT));
+
+        // Header: wordmark only + search toggle (v12 — Shafayat liked the
+        // old header here; the tile logo lives in the rail, not repeated
+        // beside the name).
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(16), dp(16), dp(8), dp(6));
+        // v16: explicit fixed header height (belt-and-braces). The
+        // full-height bug was the plain-View spacer below: a bare
+        // View with WRAP_CONTENT height measures to the full
+        // AT_MOST spec size (View.getDefaultSize), i.e. 2293px.
+        header.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(64)));
+        TextView title = new TextView(this);
+        title.setText("znode");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(22);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setContentDescription("znode");
+        title.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT));
+        header.addView(title);
+        View titleDot = new View(this);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor(Theme.ACCENT);
+        titleDot.setBackground(dotBg);
+        LinearLayout.LayoutParams dotLp =
+            new LinearLayout.LayoutParams(dp(9), dp(9));
+        dotLp.setMargins(dp(7), dp(2), 0, 0);
+        titleDot.setLayoutParams(dotLp);
+        header.addView(titleDot);
+        // Tiny version label so a screenshot proves the installed build.
+        TextView verLabel = new TextView(this);
+        verLabel.setText("v27");
+        verLabel.setTextColor(MUTED);
+        verLabel.setTextSize(11);
+        LinearLayout.LayoutParams verLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        verLp.setMargins(dp(6), dp(4), 0, 0);
+        verLabel.setLayoutParams(verLp);
+        header.addView(verLabel);
+        View headerSpacer = new View(this);
+        // v16 FIX (exact offending line): height was WRAP_CONTENT on a
+        // bare View, which measures to the full available height and
+        // stretched the header to 2293px, crushing folders/list to 0.
+        // Fixed 1dp height, like TeamPage's spacer.
+        headerSpacer.setLayoutParams(new LinearLayout.LayoutParams(0,
+            dp(1), 1f));
+        header.addView(headerSpacer);
+        FrameLayout searchBtn = new FrameLayout(this);
+        ImageView searchIcon = Icons.view(this, R.drawable.ic_search, MUTED, 22);
+        FrameLayout.LayoutParams silp = new FrameLayout.LayoutParams(dp(22), dp(22));
+        silp.gravity = Gravity.CENTER;
+        searchIcon.setLayoutParams(silp);
+        searchBtn.addView(searchIcon);
+        searchBtn.setContentDescription("Search agents");
+        searchBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        searchBtn.setOnClickListener(v -> {
+            boolean show = searchInput.getVisibility() != View.VISIBLE;
+            searchInput.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (show) searchInput.requestFocus();
+            else { searchInput.setText(""); searchQuery = ""; buildChatList(); }
+        });
+        header.addView(searchBtn);
+        homeHeader = header;
+        col.addView(header);
+
+        searchInput = new EditText(this);
+        searchInput.setHint("Search agents and teams…");
+        searchInput.setSingleLine(true);
+        searchInput.setTextColor(Color.WHITE);
+        searchInput.setHintTextColor(MUTED);
+        searchInput.setTextSize(15);
+        GradientDrawable sbg = new GradientDrawable();
+        sbg.setCornerRadius(dp(22));
+        sbg.setColor(Theme.INPUT);
+        sbg.setStroke(dp(1), Theme.BORDER);
+        searchInput.setBackground(sbg);
+        searchInput.setPadding(dp(16), dp(10), dp(16), dp(10));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        slp.setMargins(dp(16), dp(4), dp(16), dp(8));
+        searchInput.setLayoutParams(slp);
+        searchInput.setVisibility(View.GONE);
+        searchInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void afterTextChanged(Editable s) {
+                searchQuery = s.toString().trim().toLowerCase(Locale.ROOT);
+                buildChatList();
+            }
+        });
+        col.addView(searchInput);
+
+        // First-run guidance (kept from earlier versions).
+        boolean anyOpened = false;
+        for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+            if (store.lastOpened(s) > 0) anyOpened = true;
+        }
+        if (!anyOpened) {
+            TextView guide = new TextView(this);
+            guide.setText("Start: tap the + in the left rail and log in with "
+                + "email + code. Your agent appears here automatically. "
+                + "Everything is free.");
+            guide.setTextColor(MUTED);
+            guide.setTextSize(13);
+            guide.setLineSpacing(0, 1.3f);
+            guide.setPadding(dp(16), dp(2), dp(16), dp(8));
+            col.addView(guide);
+        }
+
+        // Telegram folder-style tabs.
+        LinearLayout folders = new LinearLayout(this);
+        folders.setOrientation(LinearLayout.HORIZONTAL);
+        folders.setPadding(dp(12), dp(2), dp(12), dp(6));
+        folders.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT));
+        String[] labels = {"All", "Agents", "Teams"};
+        String[] keys = {"all", "agents", "team"};
+        for (int i = 0; i < 3; i++) {
+            final String key = keys[i];
+            TextView tab = new TextView(this);
+            tab.setText(labels[i]);
+            tab.setTextSize(14);
+            tab.setGravity(Gravity.CENTER);
+            tab.setPadding(dp(14), dp(7), dp(14), dp(7));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            tab.setLayoutParams(lp);
+            tab.setOnClickListener(v -> {
+                folder = key;
+                styleFolders();
+                buildChatList();
+            });
+            folderTabs[i] = tab;
+            folders.addView(tab);
+        }
+        homeFolders = folders;
+        col.addView(folders);
+        styleFolders();
+
+        chatList = new LinearLayout(this);
+        chatList.setOrientation(LinearLayout.VERTICAL);
+        chatList.setGravity(Gravity.TOP | Gravity.START);
+        chatList.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT));
+        chatList.setPadding(0, dp(2), 0, dp(88)); // room for FAB
+        col.addView(chatList);
+
+        ScrollView scroll = new ScrollView(this);
+        homeScroll = scroll;
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(BG);
+        scroll.addView(col);
+        return scroll;
+    }
+
+    private void styleFolders() {
+        String[] keys = {"all", "agents", "team"};
+        for (int i = 0; i < 3; i++) {
+            if (folderTabs[i] == null) continue;
+            boolean active = keys[i].equals(folder);
+            folderTabs[i].setTextColor(active ? Color.WHITE : MUTED);
+            folderTabs[i].setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(16));
+            bg.setColor(active ? Theme.ACCENT : Color.TRANSPARENT);
+            folderTabs[i].setBackground(ripple(bg));
+        }
+    }
+
+    private void buildGrid() { // kept name: home rebuild entry point
+        try { buildChatList(); } catch (Throwable e) {
+            Diagnostics.log("home buildChatList failed: " + e);
+        }
+        try { buildRailAgents(); } catch (Throwable e) {
+            Diagnostics.log("rail build failed: " + e);
+        }
+    }
+
+    private void buildChatList() {
+        if (chatList == null) return;
+        chatList.removeAllViews();
+        // v9: ONLY connected agents + team rows, mixed Telegram-group
+        // style, most recent activity first. No "Add agent" rows.
+        List<Object[]> rows = new ArrayList<>(); // {ts, kind, slotOrTeamId}
+        if (!"team".equals(folder)) {
+            for (int slot = 1; slot <= SlotStore.SLOT_COUNT; slot++) {
+                if (!store.isNamedAgent(slot)) continue;
+                if (!searchQuery.isEmpty()
+                        && !store.name(slot).toLowerCase(Locale.ROOT).contains(searchQuery)
+                        && !store.role(slot).toLowerCase(Locale.ROOT).contains(searchQuery)) {
+                    continue;
+                }
+                rows.add(new Object[]{store.lastOpened(slot), "agent", slot});
+            }
+        }
+        if (!"agents".equals(folder)) {
+            JSONArray teams = teamStore.teams();
+            for (int i = 0; i < teams.length(); i++) {
+                JSONObject t = teams.optJSONObject(i);
+                if (t == null) continue;
+                String id = t.optString("id");
+                String name = t.optString("name", "Team");
+                if (!searchQuery.isEmpty()
+                        && !name.toLowerCase(Locale.ROOT).contains(searchQuery)) continue;
+                rows.add(new Object[]{teamStore.teamLastTs(id), "team", id});
+            }
+        }
+        rows.sort((a, b) -> Long.compare((Long) b[0], (Long) a[0]));
+        int shown = 0;
+        for (Object[] r : rows) {
+            if (shown > 0) chatList.addView(rowDivider());
+            if ("agent".equals(r[1])) chatList.addView(chatRow((Integer) r[2]));
+            else chatList.addView(teamRow((String) r[2]));
+            shown++;
+        }
+        if (shown == 0) {
+            ImageView emptyLogo = new ImageView(this);
+            emptyLogo.setImageResource(R.drawable.znode_logo);
+            emptyLogo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            emptyLogo.setContentDescription("znode logo");
+            LinearLayout.LayoutParams elLp =
+                new LinearLayout.LayoutParams(dp(72), dp(72));
+            elLp.gravity = Gravity.CENTER_HORIZONTAL;
+            elLp.setMargins(0, dp(28), 0, dp(4));
+            emptyLogo.setLayoutParams(elLp);
+            chatList.addView(emptyLogo);
+            TextView empty = new TextView(this);
+            boolean anyAgent = false;
+            for (int slot = 1; slot <= SlotStore.SLOT_COUNT; slot++) {
+                if (store.isNamedAgent(slot)) anyAgent = true;
+            }
+            empty.setText(anyAgent
+                ? "Nothing matches. Clear the search or pick another folder."
+                : "No agents yet. Tap the + in the left rail (or the blue + "
+                    + "button) and log in with email + code.");
+            empty.setTextColor(MUTED);
+            empty.setTextSize(14);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(dp(16), dp(8), dp(16), dp(20));
+            chatList.addView(empty);
+        }
+    }
+
+    private View teamRow(String teamId) {
+        String name = teamStore.teamName(teamId);
+        List<Integer> members = teamStore.membersOf(teamId);
+        int named = 0;
+        for (int m : members) if (store.isNamedAgent(m)) named++;
+        long ts = teamStore.teamLastTs(teamId);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(9), dp(14), dp(9));
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setBackground(ripple(null));
+        row.setOnClickListener(v -> openTeam(teamId));
+        row.setOnLongClickListener(v -> { teamMenu(teamId); return true; });
+
+        // Stacked member pics avatar.
+        FrameLayout stack = new FrameLayout(this);
+        stack.setLayoutParams(new LinearLayout.LayoutParams(dp(56), dp(56)));
+        int shownPics = 0;
+        for (int m : members) {
+            if (!store.isNamedAgent(m) || shownPics >= 3) continue;
+            AvatarView av = new AvatarView(this);
+            av.setAgent(store.avatarBitmap(m), store.name(m), m,
+                store.color(m), isRecent(m));
+            int size = members.size() <= 1 ? 56 : 38;
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(size), dp(size));
+            if (shownPics == 0) lp.gravity = Gravity.START | Gravity.TOP;
+            else if (shownPics == 1) lp.gravity = Gravity.END | Gravity.BOTTOM;
+            else { lp.gravity = Gravity.END | Gravity.TOP; }
+            av.setLayoutParams(lp);
+            stack.addView(av);
+            shownPics++;
+        }
+        if (shownPics == 0) {
+            TextView init = new TextView(this);
+            init.setText(name.isEmpty() ? "T"
+                : name.substring(0, 1).toUpperCase(Locale.ROOT));
+            init.setTextColor(Color.WHITE);
+            init.setTextSize(22);
+            init.setTypeface(Typeface.DEFAULT_BOLD);
+            init.setGravity(Gravity.CENTER);
+            GradientDrawable ibg = new GradientDrawable();
+            ibg.setShape(GradientDrawable.OVAL);
+            ibg.setColor(Theme.ACCENT);
+            init.setBackground(ibg);
+            init.setLayoutParams(new FrameLayout.LayoutParams(dp(56), dp(56)));
+            stack.addView(init);
+        }
+        row.addView(stack);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(dp(14), 0, dp(8), 0);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView nameView = new TextView(this);
+        nameView.setText(name);
+        nameView.setTextColor(Color.WHITE);
+        nameView.setTextSize(16);
+        nameView.setTypeface(Typeface.DEFAULT_BOLD);
+        nameView.setMaxLines(1);
+        nameView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        texts.addView(nameView);
+        TextView sub = new TextView(this);
+        sub.setText(named + (named == 1 ? " member" : " members")
+            + "  •  " + teamStore.teamPreview(teamId));
+        sub.setTextColor(MUTED);
+        sub.setTextSize(14);
+        sub.setMaxLines(1);
+        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        sub.setPadding(0, dp(2), 0, 0);
+        texts.addView(sub);
+        row.addView(texts);
+
+        if (ts > 0) {
+            TextView time = new TextView(this);
+            time.setText(chatTime(ts));
+            time.setTextColor(MUTED);
+            time.setTextSize(12);
+            time.setMaxLines(1);
+            time.setGravity(Gravity.END);
+            time.setLayoutParams(new LinearLayout.LayoutParams(dp(68),
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+            row.addView(time);
+        }
+        return row;
+    }
+
+    void openTeam(String teamId) {
+        currentTeamId = teamId;
+        teamPage.setTeam(teamId);
+        showPage("team");
+    }
+
+    private View rowDivider() {
+        View d = new View(this);
+        d.setBackgroundColor(Theme.BORDER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(1));
+        lp.setMargins(dp(84), 0, 0, 0); // Telegram-style inset divider
+        d.setLayoutParams(lp);
+        return d;
+    }
+
+    private View chatRow(int slot) {
+        final int s = slot;
+        boolean empty = isEmptySlot(slot);
+        boolean recent = isRecent(slot);
+        long opened = store.lastOpened(slot);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(9), dp(14), dp(9));
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setBackground(ripple(null));
+        row.setOnClickListener(v -> openSlot(s, null));
+        row.setOnLongClickListener(v -> { showProfileEditor(s); return true; });
+
+        if (empty) {
+            FrameLayout plus = new FrameLayout(this);
+            ImageView plusIcon = Icons.view(this, R.drawable.ic_plus,
+                Theme.ACCENT_LIGHT, 24);
+            FrameLayout.LayoutParams pilp = new FrameLayout.LayoutParams(dp(24), dp(24));
+            pilp.gravity = Gravity.CENTER;
+            plusIcon.setLayoutParams(pilp);
+            plus.addView(plusIcon);
+            GradientDrawable pbg = new GradientDrawable();
+            pbg.setShape(GradientDrawable.OVAL);
+            pbg.setColor(Theme.CARD);
+            pbg.setStroke(dp(1), Theme.BORDER);
+            plus.setBackground(pbg);
+            plus.setLayoutParams(new LinearLayout.LayoutParams(dp(56), dp(56)));
+            row.addView(plus);
+        } else {
+            AvatarView avatar = new AvatarView(this);
+            avatar.setAgent(store.avatarBitmap(slot), store.name(slot), slot,
+                store.color(slot), recent);
+            avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(56), dp(56)));
+            row.addView(avatar);
+        }
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(dp(14), 0, dp(8), 0);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView name = new TextView(this);
+        name.setText(empty ? "Add agent" : store.name(slot));
+        name.setTextColor(Color.WHITE);
+        name.setTextSize(16);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        name.setMaxLines(1);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        texts.addView(name);
+
+        TextView sub = new TextView(this);
+        String role = store.role(slot).trim();
+        String status;
+        if (empty) status = "Slot " + slot + " is empty — tap to log in";
+        else if (recent) status = "online";
+        else if (opened > 0) status = "last opened " + DateUtils
+            .getRelativeTimeSpanString(opened, System.currentTimeMillis(),
+                DateUtils.MINUTE_IN_MILLIS);
+        else status = "tap to open";
+        sub.setText(role.isEmpty() || empty ? status : role + "  •  " + status);
+        sub.setTextColor(recent && !empty ? Theme.ACCENT_LIGHT : MUTED);
+        sub.setTextSize(14);
+        sub.setMaxLines(1);
+        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        sub.setPadding(0, dp(2), 0, 0);
+        texts.addView(sub);
+        row.addView(texts);
+
+        LinearLayout right = new LinearLayout(this);
+        right.setOrientation(LinearLayout.VERTICAL);
+        right.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        // Fixed-width time column (v8): "5:13 PM" was truncated to "5"
+        // at the right edge because the column wrapped to content.
+        right.setLayoutParams(new LinearLayout.LayoutParams(dp(68),
+            LinearLayout.LayoutParams.WRAP_CONTENT));
+        if (opened > 0 && !empty) {
+            TextView time = new TextView(this);
+            time.setText(chatTime(opened));
+            time.setTextColor(recent ? Theme.ACCENT_LIGHT : MUTED);
+            time.setTextSize(12);
+            time.setMaxLines(1);
+            time.setGravity(Gravity.END);
+            time.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+            right.addView(time);
+        }
+        if (recent) {
+            TextView badge = new TextView(this);
+            badge.setText("");
+            badge.setTextColor(Color.WHITE);
+            badge.setTextSize(9);
+            badge.setGravity(Gravity.CENTER);
+            GradientDrawable bbg = new GradientDrawable();
+            bbg.setShape(GradientDrawable.OVAL);
+            bbg.setColor(Theme.ACCENT);
+            badge.setBackground(bbg);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(18), dp(18));
+            blp.gravity = Gravity.END;
+            blp.setMargins(0, dp(5), 0, 0);
+            badge.setLayoutParams(blp);
+            right.addView(badge);
+        }
+        row.addView(right);
+        return row;
+    }
+
+    private String chatTime(long ts) {
+        long now = System.currentTimeMillis();
+        if (DateUtils.isToday(ts)) {
+            return new SimpleDateFormat("h:mm a", Locale.getDefault())
+                .format(new Date(ts));
+        }
+        if (now - ts < 7L * 24 * 3600 * 1000) {
+            return new SimpleDateFormat("EEE", Locale.getDefault())
+                .format(new Date(ts));
+        }
+        return new SimpleDateFormat("d MMM", Locale.getDefault())
+            .format(new Date(ts));
+    }
+
+    // ---------- Page switching ----------
+
+    private void showPage(String tab) {
+        currentTab = tab;
+        // v15: exactly one page in the frame at a time.
+        View page = "team".equals(tab) ? teamView
+            : "about".equals(tab) ? aboutPage
+            : "downloads".equals(tab) ? downloadsPage : homePage;
+        for (View p : new View[]{homePage, teamView, aboutPage, downloadsPage}) {
+            if (p != null && p != page && p.getParent() == pagesFrame) {
+                pagesFrame.removeView(p);
+            }
+        }
+        if (page.getParent() != pagesFrame) {
+            page.setVisibility(View.VISIBLE);
+            page.setAlpha(1f);
+            page.setTranslationX(0f);
+            pagesFrame.addView(page, 0, pageParams());
+        } else {
+            page.setVisibility(View.VISIBLE);
+        }
+        if (fabView != null) fabView.bringToFront();
+        if ("team".equals(tab)) {
+            try { teamPage.refreshAll(); } catch (Throwable e) {
+                Diagnostics.log("team refreshAll failed: " + e);
+            }
+        }
+        if (fabView != null) {
+            fabView.setVisibility("slots".equals(tab) ? View.VISIBLE : View.GONE);
+        }
+        if ("slots".equals(tab)) { buildGrid(); logHomeLayout(); }
+        if ("about".equals(tab)) refreshDiagnostics();
+        downloadsHandler.removeCallbacks(downloadsPoll);
+        if ("downloads".equals(tab)) {
+            refreshDownloads();
+            downloadsHandler.postDelayed(downloadsPoll, 700);
+        }
+        try { buildRailAgents(); } catch (Throwable ignored) { }
+    }
+
+    /** v18: one bounded diagnostics line per home show, after layout,
+     *  so a still-broken screenshot + log names the exact geometry. */
+    private void logHomeLayout() {
+        if (homePage == null) return;
+        homePage.post(() -> {
+            try {
+                String line = "home-layout v27 root="
+                    + sizeOf(rootView) + " pages=" + sizeOf(pagesFrame)
+                    + " home=" + sizeOf(homePage)
+                    + " homeTop=" + (homePage == null ? -1 : homePage.getTop())
+                    + " homeVis=" + visOf(homePage)
+                    + " header=" + boundsOf(homeHeader)
+                    + " folders=" + boundsOf(homeFolders)
+                    + " list=" + boundsOf(chatList)
+                    + " rows=" + (chatList == null ? -1 : chatList.getChildCount())
+                    + " pageKids=" + (pagesFrame == null ? -1
+                        : pagesFrame.getChildCount());
+                if (!line.equals(lastLayoutLog)) {
+                    lastLayoutLog = line;
+                    Diagnostics.log(line);
+                }
+            } catch (Throwable ignored) { }
+        });
+    }
+
+    private String boundsOf(View v) {
+        return v == null ? "null"
+            : v.getLeft() + "," + v.getTop() + " " + v.getWidth() + "x"
+                + v.getHeight() + "/" + visOf(v);
+    }
+
+    private String sizeOf(View v) {
+        return v == null ? "null" : v.getWidth() + "x" + v.getHeight();
+    }
+
+    private String visOf(View v) {
+        if (v == null) return "null";
+        return v.getVisibility() == View.VISIBLE ? "VISIBLE"
+            : v.getVisibility() == View.GONE ? "GONE" : "INVISIBLE";
+    }
+
+    private void setPageVisible(View page, boolean visible) {
+        if (page == null) return;
+        if (visible && page.getVisibility() != View.VISIBLE) {
+            page.setVisibility(View.VISIBLE);
+            page.setAlpha(0f);
+            page.setTranslationX(dp(14));
+            page.animate().alpha(1f).translationX(0f).setDuration(180).start();
+        } else if (!visible) {
+            page.setVisibility(View.GONE);
+        }
+    }
+
+
+    // ---------- Downloads (v17) ----------
+
+    private ScrollView buildDownloadsPage() {
+        ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.TOP);
+        col.setPadding(0, dp(10), 0, dp(28));
+        col.setLayoutParams(new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT));
+        TextView title = new TextView(this);
+        title.setText("Downloads");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(22);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setPadding(dp(16), dp(8), dp(16), dp(2));
+        col.addView(title);
+        TextView sub = new TextView(this);
+        sub.setText("Files from your agents save to Downloads/znode. "
+            + "Tap a finished file to open it; tap an APK to install "
+            + "(Android will ask you to confirm).");
+        sub.setTextColor(MUTED);
+        sub.setTextSize(13);
+        sub.setLineSpacing(0, 1.3f);
+        sub.setPadding(dp(16), 0, dp(16), dp(10));
+        col.addView(sub);
+        downloadsList = new LinearLayout(this);
+        downloadsList.setOrientation(LinearLayout.VERTICAL);
+        col.addView(downloadsList);
+        sv.addView(col);
+        return sv;
+    }
+
+    private String downloadKindLabel(Downloads.Entry e) {
+        String n = e.name.toLowerCase(Locale.ROOT);
+        if (e.isApk()) return "APK";
+        if (n.endsWith(".zip") || n.endsWith(".rar") || n.endsWith(".7z")) return "ZIP";
+        if (n.endsWith(".pdf")) return "PDF";
+        if (e.mime.startsWith("image/")) return "IMG";
+        if (e.mime.startsWith("video/")) return "VID";
+        if (e.mime.startsWith("audio/")) return "AUD";
+        if (n.endsWith(".doc") || n.endsWith(".docx")) return "DOC";
+        if (n.endsWith(".xls") || n.endsWith(".xlsx") || n.endsWith(".csv")) return "XLS";
+        if (n.endsWith(".ppt") || n.endsWith(".pptx")) return "PPT";
+        if (n.endsWith(".txt") || n.endsWith(".md")) return "TXT";
+        if (n.endsWith(".html") || n.endsWith(".htm")) return "HTML";
+        int dot = n.lastIndexOf('.');
+        if (dot > 0 && n.length() - dot <= 5) {
+            return n.substring(dot + 1).toUpperCase(Locale.ROOT);
+        }
+        return "FILE";
+    }
+
+    private void refreshDownloads() {
+        if (downloadsList == null) return;
+        try {
+            downloadsList.removeAllViews();
+            java.util.List<Downloads.Entry> entries = Downloads.list(this);
+            if (entries.isEmpty()) {
+                TextView empty = new TextView(this);
+                empty.setText("No downloads yet.\n\nOpen an agent and tap a "
+                    + "file they sent — for example a znode APK version — "
+                    + "and it will download here.");
+                empty.setTextColor(MUTED);
+                empty.setTextSize(14);
+                empty.setLineSpacing(0, 1.35f);
+                empty.setPadding(dp(16), dp(18), dp(16), dp(18));
+                downloadsList.addView(empty);
+                return;
+            }
+            for (Downloads.Entry e : entries) {
+                downloadsList.addView(downloadRow(e));
+            }
+        } catch (Throwable t) {
+            Diagnostics.log("downloads refresh failed: " + t);
+        }
+    }
+
+    private View downloadRow(Downloads.Entry e) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(10), dp(12), dp(10));
+        row.setClickable(true);
+        row.setBackground(ripple(null));
+
+        TextView icon = new TextView(this);
+        icon.setText(downloadKindLabel(e));
+        icon.setTextColor(e.isApk() ? Color.WHITE : Theme.ACCENT_LIGHT);
+        icon.setTextSize(11);
+        icon.setTypeface(Typeface.DEFAULT_BOLD);
+        icon.setGravity(Gravity.CENTER);
+        GradientDrawable ibg = new GradientDrawable();
+        ibg.setCornerRadius(dp(12));
+        ibg.setColor(e.isApk() ? Theme.ACCENT : Theme.CARD);
+        ibg.setStroke(dp(1), Theme.BORDER);
+        icon.setBackground(ibg);
+        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        row.addView(icon);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(dp(12), 0, dp(6), 0);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView name = new TextView(this);
+        name.setText(e.name);
+        name.setTextColor(Color.WHITE);
+        name.setTextSize(15);
+        name.setMaxLines(2);
+        texts.addView(name);
+        TextView status = new TextView(this);
+        status.setTextSize(12);
+        status.setPadding(0, dp(2), 0, 0);
+        String when = chatTime(e.created);
+        switch (e.status) {
+            case "downloading":
+                status.setTextColor(Theme.ACCENT_LIGHT);
+                status.setText(e.total > 0
+                    ? Downloads.formatSize(e.downloaded) + " / "
+                        + Downloads.formatSize(e.total) + " • downloading…"
+                    : Downloads.formatSize(e.downloaded) + " • downloading…");
+                break;
+            case "done":
+                status.setTextColor(MUTED);
+                status.setText(Downloads.formatSize(e.downloaded)
+                    + " • " + when + (e.isApk() ? " • tap to install"
+                        : " • tap to open"));
+                break;
+            case "cancelled":
+                status.setTextColor(MUTED);
+                status.setText("Cancelled • " + when);
+                break;
+            default:
+                status.setTextColor(MUTED);
+                status.setText("Failed"
+                    + (e.error.isEmpty() ? "" : ": " + e.error)
+                    + " • " + when);
+                break;
+        }
+        texts.addView(status);
+        if ("downloading".equals(e.status)) {
+            android.widget.ProgressBar bar =
+                new android.widget.ProgressBar(this, null,
+                    android.R.attr.progressBarStyleHorizontal);
+            bar.setMax(100);
+            bar.setIndeterminate(e.total <= 0);
+            if (e.total > 0) {
+                bar.setProgress((int) Math.min(100,
+                    e.downloaded * 100 / e.total));
+            }
+            bar.setProgressTintList(
+                ColorStateList.valueOf(Theme.ACCENT));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(6));
+            blp.setMargins(0, dp(6), 0, dp(2));
+            bar.setLayoutParams(blp);
+            texts.addView(bar);
+        }
+        row.addView(texts);
+
+        if ("downloading".equals(e.status)) {
+            FrameLayout cancel = new FrameLayout(this);
+            ImageView cancelIcon = Icons.view(this, R.drawable.ic_x, MUTED, 20);
+            FrameLayout.LayoutParams cilp = new FrameLayout.LayoutParams(dp(20), dp(20));
+            cilp.gravity = Gravity.CENTER;
+            cancelIcon.setLayoutParams(cilp);
+            cancel.addView(cancelIcon);
+            cancel.setContentDescription("Cancel download");
+            cancel.setLayoutParams(
+                new LinearLayout.LayoutParams(dp(42), dp(42)));
+            cancel.setOnClickListener(v -> {
+                Downloads.requestCancel(this, e.id);
+                refreshDownloads();
+            });
+            row.addView(cancel);
+        } else if ("failed".equals(e.status)
+                || "cancelled".equals(e.status)) {
+            TextView retry = new TextView(this);
+            retry.setText("Retry");
+            retry.setTextColor(Color.WHITE);
+            retry.setTextSize(13);
+            retry.setTypeface(Typeface.DEFAULT_BOLD);
+            retry.setGravity(Gravity.CENTER);
+            GradientDrawable rbg = new GradientDrawable();
+            rbg.setCornerRadius(dp(16));
+            rbg.setColor(Theme.ACCENT);
+            retry.setBackground(rbg);
+            retry.setPadding(dp(12), dp(8), dp(12), dp(8));
+            retry.setOnClickListener(v -> retryDownload(e));
+            row.addView(retry);
+        } else {
+            ImageView chevron = Icons.view(this, R.drawable.ic_chevron_right,
+                MUTED, 20);
+            chevron.setLayoutParams(
+                new LinearLayout.LayoutParams(dp(28), dp(42)));
+            row.addView(chevron);
+        }
+
+        row.setOnClickListener(v -> {
+            if ("done".equals(e.status)) openDownload(e);
+            else if ("failed".equals(e.status)
+                    || "cancelled".equals(e.status)) {
+                downloadMenu(e);
+            }
+        });
+        row.setOnLongClickListener(v -> { downloadMenu(e); return true; });
+        return row;
+    }
+
+    private Uri downloadUri(Downloads.Entry e) {
+        if (e.uri != null && !e.uri.isEmpty()) return Uri.parse(e.uri);
+        if (e.path != null && !e.path.isEmpty()) {
+            return ZnodeFileProvider.uriFor(this, new File(e.path));
+        }
+        return null;
+    }
+
+    private void openDownload(Downloads.Entry e) {
+        Uri uri = downloadUri(e);
+        if (uri == null) {
+            TopToast.show(this, "File is missing", true);
+            return;
+        }
+        if (e.isApk() && android.os.Build.VERSION.SDK_INT >= 26
+                && !getPackageManager().canRequestPackageInstalls()) {
+            new AlertDialog.Builder(this)
+                .setTitle("Allow installs from znode?")
+                .setMessage("Android needs your permission before znode "
+                    + "can open an APK installer. Allow it on the next "
+                    + "screen, come back, and tap the APK again. "
+                    + "Android still asks before every install.")
+                .setPositiveButton("Open settings", (d, w) -> {
+                    try {
+                        Intent i = new Intent(
+                            android.provider.Settings
+                                .ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:" + getPackageName()));
+                        startActivity(i);
+                    } catch (Throwable t) {
+                        TopToast.show(this, "Could not open install settings", true);
+                    }
+                })
+                .setNegativeButton("Not now", null)
+                .show();
+            return;
+        }
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, e.mime);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            Diagnostics.log("download open name=" + e.name
+                + " apk=" + e.isApk());
+        } catch (Throwable t) {
+            TopToast.show(this, "No app can open " + e.name, true);
+            Diagnostics.log("download open failed name=" + e.name
+                + ": " + t);
+        }
+    }
+
+    private void retryDownload(Downloads.Entry e) {
+        if (e.slot < 1 || e.slot > SlotStore.SLOT_COUNT) {
+            TopToast.show(this, "Link expired — tap the file in chat again", true);
+            return;
+        }
+        openSlot(e.slot, "download-retry", e.id);
+    }
+
+    private void downloadMenu(Downloads.Entry e) {
+        boolean canRetry = "failed".equals(e.status)
+            || "cancelled".equals(e.status);
+        String[] items = canRetry
+            ? new String[]{"Retry", "Open", "Share", "Copy name", "Delete"}
+            : new String[]{"Open", "Share", "Copy name", "Delete"};
+        new AlertDialog.Builder(this)
+            .setTitle(e.name)
+            .setItems(items, (d, which) -> {
+                if (canRetry) {
+                    if (which == 0) { retryDownload(e); return; }
+                    which--;
+                }
+                switch (which) {
+                    case 0:
+                        if ("done".equals(e.status)) openDownload(e);
+                        else TopToast.show(this, "Download is " + e.status, false);
+                        break;
+                    case 1: shareDownload(e); break;
+                    case 2:
+                        try {
+                            android.content.ClipboardManager cm =
+                                (android.content.ClipboardManager)
+                                    getSystemService(CLIPBOARD_SERVICE);
+                            cm.setPrimaryClip(android.content.ClipData
+                                .newPlainText("file name", e.name));
+                            TopToast.show(this, "Name copied", false);
+                        } catch (Throwable ignored) { }
+                        break;
+                    case 3: deleteDownload(e); break;
+                }
+            }).show();
+    }
+
+    private void shareDownload(Downloads.Entry e) {
+        Uri uri = downloadUri(e);
+        if (uri == null || !"done".equals(e.status)) {
+            TopToast.show(this, "File is not downloaded yet", false);
+            return;
+        }
+        try {
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType(e.mime);
+            i.putExtra(Intent.EXTRA_STREAM, uri);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(i, "Share " + e.name));
+        } catch (Throwable t) {
+            TopToast.show(this, "No app available to share with", true);
+        }
+    }
+
+    private void deleteDownload(Downloads.Entry e) {
+        new AlertDialog.Builder(this)
+            .setTitle("Delete " + e.name + "?")
+            .setMessage("The downloaded file is removed from this phone.")
+            .setPositiveButton("Delete", (d, w) -> {
+                try {
+                    Uri uri = downloadUri(e);
+                    if (uri != null) {
+                        getContentResolver().delete(uri, null, null);
+                    }
+                    if (e.path != null && !e.path.isEmpty()) {
+                        new File(e.path).delete();
+                    }
+                } catch (Throwable ignored) { }
+                Downloads.remove(this, e.id);
+                Diagnostics.log("download deleted name=" + e.name);
+                refreshDownloads();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private View settingsActionRow(int icon, String title, String detail,
+                                   View.OnClickListener action) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(12), dp(16), dp(12));
+        row.setClickable(true);
+        row.setBackground(ripple(null));
+        FrameLayout iconView = new FrameLayout(this);
+        ImageView iconImg = Icons.view(this, icon, Theme.ACCENT_LIGHT, 20);
+        FrameLayout.LayoutParams iilp = new FrameLayout.LayoutParams(dp(20), dp(20));
+        iilp.gravity = Gravity.CENTER;
+        iconImg.setLayoutParams(iilp);
+        iconView.addView(iconImg);
+        GradientDrawable ibg = new GradientDrawable();
+        ibg.setShape(GradientDrawable.OVAL);
+        ibg.setColor(Theme.CARD);
+        ibg.setStroke(dp(1), Theme.BORDER);
+        iconView.setBackground(ibg);
+        iconView.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(40)));
+        row.addView(iconView);
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(dp(14), 0, 0, 0);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView titleView = new TextView(this);
+        titleView.setText(title);
+        titleView.setTextColor(Color.WHITE);
+        titleView.setTextSize(16);
+        texts.addView(titleView);
+        TextView detailView = new TextView(this);
+        detailView.setText(detail);
+        detailView.setTextColor(MUTED);
+        detailView.setTextSize(13);
+        detailView.setLineSpacing(0, 1.3f);
+        texts.addView(detailView);
+        row.addView(texts);
+        ImageView chevron = Icons.view(this, R.drawable.ic_chevron_right,
+            MUTED, 20);
+        row.addView(chevron);
+        row.setOnClickListener(action);
+        return row;
+    }
+
+    // ---------- About = settings-style list ----------
+
+    private ScrollView buildAboutPage() {
+        ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.TOP);
+        col.setPadding(0, dp(10), 0, dp(28));
+        col.setLayoutParams(new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT));
+
+        // Profile header with znode logo tile.
+        LinearLayout profile = new LinearLayout(this);
+        profile.setOrientation(LinearLayout.HORIZONTAL);
+        profile.setGravity(Gravity.CENTER_VERTICAL);
+        profile.setPadding(dp(16), dp(12), dp(16), dp(16));
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.znode_logo);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        logo.setContentDescription("znode logo");
+        GradientDrawable logoBg = new GradientDrawable();
+        logoBg.setCornerRadius(dp(18));
+        logoBg.setColor(Theme.CARD_TOP);
+        logoBg.setStroke(dp(1), Theme.BORDER);
+        logo.setBackground(logoBg);
+        logo.setPadding(dp(4), dp(4), dp(4), dp(4));
+        logo.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(64)));
+        profile.addView(logo);
+        LinearLayout ptexts = new LinearLayout(this);
+        ptexts.setOrientation(LinearLayout.VERTICAL);
+        ptexts.setPadding(dp(14), 0, 0, 0);
+        // Tile logo only here too (v12) — no wordmark repeated beside it.
+        TextView psub = new TextView(this);
+        psub.setText("Version 27.0 • made for Shafayat\nAll features free, no plans, no paywall\nIcons: Lucide (ISC License, lucide.dev)");
+        psub.setTextColor(MUTED);
+        psub.setTextSize(13);
+        psub.setLineSpacing(0, 1.3f);
+        ptexts.addView(psub);
+        profile.addView(ptexts);
+        col.addView(profile);
+
+        col.addView(settingsRow(R.drawable.ic_users, "Agents, names & pics",
+            "Long-press a chat row or rail avatar to open the profile editor: "
+            + "name, role, accent shade and pic. The app fetches the real "
+            + "avatar from the Muse page — including its movement when the "
+            + "video source is reachable; your gallery pic always wins."));
+        col.addView(settingsRow(R.drawable.ic_message_circle, "Teams",
+            "Create as many named teams as you like (blue + button); an agent "
+            + "can be in several teams. Each team has its own chat, task board "
+            + "and roster intro, so members know each other. Ask team, Relay, "
+            + "@Mention, or dedicate tasks to an owner. Long-press a team row "
+            + "to rename, change members or delete. Stored only on this phone."));
+        col.addView(settingsRow(R.drawable.ic_layers, "How slots work",
+            "Each slot is a separate Muse login kept apart by Android itself "
+            + "(own process + own browser storage), so agents stay signed into "
+            + "different accounts at the same time."));
+        col.addView(settingsRow(R.drawable.ic_mail, "Login tip",
+            "Use email + code to log in. Google sign-in is blocked inside "
+            + "in-app browsers by Google's own policy, so the Google button may fail."));
+        col.addView(settingsRow(R.drawable.ic_rotate_cw, "If a slot feels stuck",
+            "Use ⋮ menu → Reload page. If Muse still misbehaves, ⋮ → Close slot "
+            + "frees its memory without deleting the login, then open it again."));
+
+        col.addView(settingsActionRow(R.drawable.ic_download_bold, "Downloads",
+            "Files agents give you download to Downloads/znode. "
+            + "Tap an APK there to install it (Android asks first).",
+            v -> showPage("downloads")));
+
+        // v18 usage rings toggle (default on).
+        col.addView(buildUsageToggleRow());
+
+        // v18 session probe (diagnostics-first, manual).
+        col.addView(settingsActionRow(R.drawable.ic_activity, "Probe: team session",
+            "Test whether znode can create, rename, save and reopen a "
+            + "dedicated team session in one agent's account — with a "
+            + "live checklist. The probe message is sent only into a "
+            + "verified session. Run javri first, then furi.",
+            v -> probePickSlot()));
+
+        // Diagnostics row (expandable, preserved behavior).
+        LinearLayout diagSection = new LinearLayout(this);
+        diagSection.setOrientation(LinearLayout.VERTICAL);
+        diagSection.setPadding(dp(16), dp(14), dp(16), 0);
+        TextView diagTitle = new TextView(this);
+        diagTitle.setText("Diagnostics");
+        diagTitle.setTextColor(Color.WHITE);
+        diagTitle.setTextSize(16);
+        diagTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        diagSection.addView(diagTitle);
+        TextView diagHint = new TextView(this);
+        diagHint.setText("If znode crashes or a name/pic grab fails, the reason is "
+            + "recorded here (no chat content). Copy or share this log to javri "
+            + "so the exact cause can be fixed.");
+        diagHint.setTextColor(MUTED);
+        diagHint.setTextSize(13);
+        diagHint.setLineSpacing(0, 1.3f);
+        diagHint.setPadding(0, dp(3), 0, 0);
+        diagSection.addView(diagHint);
+        diagnosticsView = new TextView(this);
+        diagnosticsView.setTextSize(11);
+        diagnosticsView.setTextColor(MUTED);
+        diagnosticsView.setTypeface(Typeface.MONOSPACE);
+        diagnosticsView.setTextIsSelectable(true);
+        GradientDrawable diagBg = new GradientDrawable();
+        diagBg.setCornerRadius(dp(12));
+        diagBg.setColor(CARD);
+        diagBg.setStroke(dp(1), Theme.BORDER);
+        diagnosticsView.setBackground(diagBg);
+        diagnosticsView.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        diagLp.setMargins(0, dp(10), 0, 0);
+        diagnosticsView.setLayoutParams(diagLp);
+        diagSection.addView(diagnosticsView);
+        LinearLayout diagRow = new LinearLayout(this);
+        diagRow.setOrientation(LinearLayout.HORIZONTAL);
+        diagRow.setPadding(0, dp(10), 0, 0);
+        diagRow.addView(diagButton("Copy log", v -> copyDiagnostics()));
+        diagRow.addView(diagButton("Share log", v -> shareDiagnostics()));
+        diagRow.addView(diagButton("Clear", v -> {
+            Diagnostics.clear();
+            refreshDiagnostics();
+        }));
+        diagSection.addView(diagRow);
+        TextView probeTitle = new TextView(this);
+        probeTitle.setText("Last probe checklist");
+        probeTitle.setTextColor(Color.WHITE);
+        probeTitle.setTextSize(14);
+        probeTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        probeTitle.setPadding(0, dp(16), 0, dp(6));
+        diagSection.addView(probeTitle);
+        probeStatusView = new TextView(this);
+        probeStatusView.setTextSize(12);
+        probeStatusView.setTextColor(MUTED);
+        probeStatusView.setLineSpacing(0, 1.35f);
+        probeStatusView.setTextIsSelectable(true);
+        GradientDrawable probeBg = new GradientDrawable();
+        probeBg.setCornerRadius(dp(12));
+        probeBg.setColor(CARD);
+        probeBg.setStroke(dp(1), Theme.BORDER);
+        probeStatusView.setBackground(probeBg);
+        probeStatusView.setPadding(dp(12), dp(10), dp(12), dp(10));
+        diagSection.addView(probeStatusView);
+        col.addView(diagSection);
+
+        sv.addView(col);
+        return sv;
+    }
+
+    private View settingsRow(int icon, String title, String detail) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(12), dp(16), dp(12));
+        row.setClickable(true);
+        row.setBackground(ripple(null));
+        FrameLayout iconView = new FrameLayout(this);
+        ImageView iconImg = Icons.view(this, icon, Theme.ACCENT_LIGHT, 20);
+        FrameLayout.LayoutParams iilp = new FrameLayout.LayoutParams(dp(20), dp(20));
+        iilp.gravity = Gravity.CENTER;
+        iconImg.setLayoutParams(iilp);
+        iconView.addView(iconImg);
+        GradientDrawable ibg = new GradientDrawable();
+        ibg.setShape(GradientDrawable.OVAL);
+        ibg.setColor(Theme.CARD);
+        ibg.setStroke(dp(1), Theme.BORDER);
+        iconView.setBackground(ibg);
+        iconView.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(40)));
+        row.addView(iconView);
+        TextView titleView = new TextView(this);
+        titleView.setText(title);
+        titleView.setTextColor(Color.WHITE);
+        titleView.setTextSize(16);
+        titleView.setPadding(dp(14), 0, 0, 0);
+        titleView.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(titleView);
+        ImageView chevron = Icons.view(this, R.drawable.ic_chevron_right,
+            MUTED, 20);
+        row.addView(chevron);
+        wrap.addView(row);
+        TextView detailView = new TextView(this);
+        detailView.setText(detail);
+        detailView.setTextColor(MUTED);
+        detailView.setTextSize(14);
+        detailView.setLineSpacing(0, 1.3f);
+        detailView.setPadding(dp(70), 0, dp(16), dp(12));
+        detailView.setVisibility(View.GONE);
+        wrap.addView(detailView);
+        row.setOnClickListener(v -> detailView.setVisibility(
+            detailView.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+        return wrap;
+    }
+
+    private Button diagButton(String label, View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(13);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(11));
+        bg.setColor(Theme.INPUT);
+        bg.setStroke(dp(1), Theme.BORDER);
+        b.setBackground(ripple(bg));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(dp(3), 0, dp(3), 0);
+        b.setLayoutParams(lp);
+        b.setOnClickListener(listener);
+        return b;
+    }
+
+    private void refreshDiagnostics() {
+        refreshProbeStatus();
+        if (usageToggle != null) {
+            boolean show = UsageStore.showRings(this);
+            if (usageToggle.isChecked() != show) {
+                usageToggleSyncing = true;
+                usageToggle.setChecked(show);
+                usageToggleSyncing = false;
+            }
+        }
+        if (diagnosticsView == null) return;
+        try {
+            String log = Diagnostics.read();
+            if (log.length() > 6000) log = "…\n" + log.substring(log.length() - 6000);
+            diagnosticsView.setText(log);
+        } catch (Throwable e) {
+            diagnosticsView.setText("(diagnostics unavailable: " + e + ")");
+        }
+    }
+
+    private void copyDiagnostics() {
+        try {
+            android.content.ClipboardManager cm =
+                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText(
+                "znode diagnostics", Diagnostics.read()));
+            TopToast.show(this, "Diagnostics log copied", false);
+        } catch (Throwable e) {
+            TopToast.show(this, "Copy failed", false);
+        }
+    }
+
+    private void shareDiagnostics() {
+        try {
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.putExtra(Intent.EXTRA_SUBJECT, "znode diagnostics");
+            i.putExtra(Intent.EXTRA_TEXT, Diagnostics.read());
+            startActivity(Intent.createChooser(i, "Share diagnostics log"));
+        } catch (Throwable e) {
+            TopToast.show(this, "No app available to share with", false);
+        }
+    }
+
+    @Override public void onBackPressed() {
+        if (downloadBubble != null && downloadBubble.handleBack()) return;
+        if (!"slots".equals(currentTab)) { showPage("slots"); return; }
+        super.onBackPressed();
+    }
+
+    @Override protected void onPause() {
+        super.onPause();
+        if (teamPage != null) teamPage.onHostPause();
+        if (downloadBubble != null) downloadBubble.stop();
+        downloadsHandler.removeCallbacks(downloadsPoll);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (downloadBubble != null) downloadBubble.start();
+        try { teamStore.reload(); } catch (Throwable ignored) { }
+        try { buildGrid(); } catch (Throwable e) {
+            Diagnostics.log("home buildGrid failed: " + e);
+        }
+        try { teamPage.onResumeCheck(); } catch (Throwable e) {
+            Diagnostics.log("team onResumeCheck failed: " + e);
+        }
+        if ("about".equals(currentTab)) refreshDiagnostics();
+        if ("downloads".equals(currentTab)) {
+            refreshDownloads();
+            downloadsHandler.removeCallbacks(downloadsPoll);
+            downloadsHandler.postDelayed(downloadsPoll, 700);
+        }
+    }
+
+    // ---------- Slot launching (TeamPage.Host) ----------
+
+    @Override public void openSlotNormal(int slot) {
+        openSlot(slot, null);
+    }
+
+    @Override public void launchSlotForTeam(int slot) {
+        openSlot(slot, "team");
+    }
+
+    @Override public void openLinkedSession(int slot, String url) {
+        store.markOpened(slot);
+        Intent i = new Intent(this, SlotStore.slotClass(slot));
+        i.putExtra("slot", slot);
+        i.putExtra("mode", "open-url");
+        i.putExtra("openUrl", url);
+        String[] names = new String[SlotStore.SLOT_COUNT];
+        String[] roles = new String[SlotStore.SLOT_COUNT];
+        int[] colors = new int[SlotStore.SLOT_COUNT];
+        boolean[] manualNames = new boolean[SlotStore.SLOT_COUNT];
+        for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+            names[s - 1] = store.name(s);
+            roles[s - 1] = store.role(s);
+            colors[s - 1] = store.color(s);
+            manualNames[s - 1] = store.nameIsManual(s);
+        }
+        i.putExtra("names", names);
+        i.putExtra("manualNames", manualNames);
+        i.putExtra("roles", roles);
+        i.putExtra("colors", colors);
+        startActivity(i);
+        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+    }
+
+    void openSlot(int slot, String mode) { openSlot(slot, mode, null); }
+
+    void openSlot(int slot, String mode, String downloadId) {
+        store.markOpened(slot);
+        Intent i = new Intent(this, SlotStore.slotClass(slot));
+        i.putExtra("slot", slot);
+        if (mode != null) i.putExtra("mode", mode);
+        if (downloadId != null) i.putExtra("downloadId", downloadId);
+        String[] names = new String[SlotStore.SLOT_COUNT];
+        String[] roles = new String[SlotStore.SLOT_COUNT];
+        int[] colors = new int[SlotStore.SLOT_COUNT];
+        boolean[] manualNames = new boolean[SlotStore.SLOT_COUNT];
+        for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+            names[s - 1] = store.name(s);
+            roles[s - 1] = store.role(s);
+            colors[s - 1] = store.color(s);
+            manualNames[s - 1] = store.nameIsManual(s);
+        }
+        i.putExtra("names", names);
+        i.putExtra("manualNames", manualNames);
+        i.putExtra("roles", roles);
+        i.putExtra("colors", colors);
+        startActivity(i);
+        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+    }
+
+    // ---------- TeamPage.Host callbacks ----------
+
+    @Override public void editAgentProfile(int slot) { showProfileEditor(slot); }
+
+    @Override public void onTeamDataChanged() {
+        try { buildGrid(); } catch (Throwable ignored) { }
+    }
+
+    @Override public void teamMenu(String teamId) {
+        String name = teamStore.teamName(teamId);
+        String[] items = {"Open team", "Rename team", "Edit members", "Delete team"};
+        new AlertDialog.Builder(this)
+            .setTitle(name)
+            .setItems(items, (d, which) -> {
+                switch (which) {
+                    case 0: openTeam(teamId); break;
+                    case 1: renameTeamDialog(teamId); break;
+                    case 2: editTeamMembersDialog(teamId); break;
+                    case 3:
+                        deleteTeam(teamId);
+                        break;
+                }
+            }).show();
+    }
+
+    // v10 TeamPage.Host: normal-chat header back + info-sheet actions.
+    @Override public void goBack() { showPage("slots"); }
+
+    @Override public void renameTeam(String teamId) { renameTeamDialog(teamId); }
+
+    @Override public void editTeamMembers(String teamId) {
+        editTeamMembersDialog(teamId);
+    }
+
+    @Override public void deleteTeam(String teamId) {
+        String name = teamStore.teamName(teamId);
+        new AlertDialog.Builder(this)
+            .setTitle("Delete " + name + "?")
+            .setMessage("This team's chat history and tasks on this "
+                + "phone are deleted. Agents and their logins are "
+                + "not touched.")
+            .setPositiveButton("Delete", (dd, w) -> {
+                teamStore.deleteTeam(teamId);
+                JSONObject first = teamStore.firstTeam();
+                currentTeamId = first == null
+                    ? TeamStore.DEFAULT_TEAM_ID
+                    : first.optString("id", TeamStore.DEFAULT_TEAM_ID);
+                teamPage.setTeam(currentTeamId);
+                showPage("slots");
+                buildGrid();
+                TopToast.show(this, "Team deleted", false);
+            })
+            .setNegativeButton("Cancel", null).show();
+    }
+
+    private List<Integer> namedSlots() {
+        List<Integer> out = new ArrayList<>();
+        for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+            if (store.isNamedAgent(s)) out.add(s);
+        }
+        return out;
+    }
+
+    private void createTeamDialog() {
+        List<Integer> slots = namedSlots();
+        if (slots.isEmpty()) {
+            TopToast.show(this, "Connect an agent first, then create a team", false);
+            return;
+        }
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(8), dp(20), 0);
+        EditText nameInput = new EditText(this);
+        nameInput.setHint("Team name (e.g. Agency Team)");
+        nameInput.setSingleLine(true);
+        col.addView(nameInput);
+        TextView label = new TextView(this);
+        label.setText("Members");
+        label.setTextColor(MUTED);
+        label.setTextSize(13);
+        label.setPadding(0, dp(12), 0, dp(4));
+        col.addView(label);
+        List<CheckBox> boxes = new ArrayList<>();
+        for (int slot : slots) {
+            CheckBox cb = new CheckBox(this);
+            String role = store.role(slot).trim();
+            cb.setText(store.name(slot) + (role.isEmpty() ? "" : "  •  " + role));
+            cb.setTextColor(Color.WHITE);
+            cb.setChecked(true);
+            col.addView(cb);
+            boxes.add(cb);
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Create team")
+            .setView(col)
+            .setPositiveButton("Create", (d, w) -> {
+                String name = nameInput.getText().toString().trim();
+                if (name.isEmpty()) name = "New Team";
+                List<Integer> members = new ArrayList<>();
+                for (int i = 0; i < slots.size(); i++) {
+                    if (boxes.get(i).isChecked()) members.add(slots.get(i));
+                }
+                if (members.isEmpty()) {
+                    TopToast.show(this, "Pick at least one member", false);
+                    return;
+                }
+                String id = teamStore.createTeam(name, members);
+                buildGrid();
+                if (id != null) openTeam(id);
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void renameTeamDialog(String teamId) {
+        EditText input = new EditText(this);
+        input.setText(teamStore.teamName(teamId));
+        input.setSelection(input.getText().length());
+        input.setSingleLine(true);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(8), dp(20), 0);
+        col.addView(input);
+        new AlertDialog.Builder(this)
+            .setTitle("Rename team")
+            .setView(col)
+            .setPositiveButton("Save", (d, w) -> {
+                teamStore.renameTeam(teamId, input.getText().toString());
+                teamPage.refreshAll();
+                buildGrid();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void editTeamMembersDialog(String teamId) {
+        List<Integer> slots = namedSlots();
+        List<Integer> current = teamStore.membersOf(teamId);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(8), dp(20), 0);
+        List<CheckBox> boxes = new ArrayList<>();
+        for (int slot : slots) {
+            CheckBox cb = new CheckBox(this);
+            String role = store.role(slot).trim();
+            cb.setText(store.name(slot) + (role.isEmpty() ? "" : "  •  " + role));
+            cb.setTextColor(Color.WHITE);
+            cb.setChecked(current.contains(slot));
+            col.addView(cb);
+            boxes.add(cb);
+        }
+        if (slots.isEmpty()) {
+            TextView none = new TextView(this);
+            none.setText("No connected agents yet.");
+            none.setTextColor(MUTED);
+            col.addView(none);
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Members of " + teamStore.teamName(teamId))
+            .setView(col)
+            .setPositiveButton("Save", (d, w) -> {
+                List<Integer> members = new ArrayList<>();
+                for (int i = 0; i < slots.size(); i++) {
+                    if (boxes.get(i).isChecked()) members.add(slots.get(i));
+                }
+                teamStore.setTeamMembers(teamId, members);
+                teamPage.setTeam(teamId);
+                teamPage.refreshAll();
+                buildGrid();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    // ---------- Profile editor (bottom sheet, Muse-style) ----------
+
+    void showProfileEditor(int slot) {
+        editorSlot = slot;
+        android.app.Dialog dialog = new android.app.Dialog(this);
+        editorDialog = dialog;
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.setPadding(dp(22), dp(14), dp(22), dp(22));
+        GradientDrawable sheetBg = new GradientDrawable();
+        sheetBg.setColor(Theme.SURFACE);
+        sheetBg.setCornerRadii(new float[]{
+            dp(24), dp(24), dp(24), dp(24), 0, 0, 0, 0});
+        col.setBackground(sheetBg);
+
+        // Drag handle.
+        View handle = new View(this);
+        GradientDrawable handleBg = new GradientDrawable();
+        handleBg.setCornerRadius(dp(3));
+        handleBg.setColor(Theme.BORDER);
+        handle.setBackground(handleBg);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(44), dp(5));
+        hlp.setMargins(0, 0, 0, dp(16));
+        handle.setLayoutParams(hlp);
+        col.addView(handle);
+
+        // Big avatar preview (animated when a fetched animation exists).
+        editorAvatar = new AvatarView(this);
+        editorAvatar.setAgent(store.avatarBitmap(slot), store.name(slot), slot,
+            store.color(slot), isRecent(slot));
+        editorAvatar.setLayoutParams(new LinearLayout.LayoutParams(dp(104), dp(104)));
+        col.addView(editorAvatar);
+
+        TextView slotLabel = new TextView(this);
+        slotLabel.setText("Slot " + slot + (store.isNamedAgent(slot)
+            ? "  •  connected" : "  •  not connected yet"));
+        slotLabel.setTextColor(MUTED);
+        slotLabel.setTextSize(12);
+        slotLabel.setPadding(0, dp(8), 0, dp(12));
+        col.addView(slotLabel);
+
+        // v18 weekly usage: big ring + stats + 7-day chart + Refresh.
+        col.addView(buildUsageSection(slot, dialog));
+
+        EditText nameInput = editorField("Agent name (e.g. javri)",
+            store.isNamedAgent(slot) ? store.name(slot) : "");
+        col.addView(nameInput);
+        EditText roleInput = editorField("Role / title (e.g. Manager, Researcher)",
+            store.role(slot));
+        col.addView(roleInput);
+
+        // Color shade picker (blue/white/gray only).
+        TextView colorLabel = new TextView(this);
+        colorLabel.setText("Accent shade");
+        colorLabel.setTextColor(MUTED);
+        colorLabel.setTextSize(13);
+        colorLabel.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT));
+        colorLabel.setPadding(0, dp(12), 0, dp(6));
+        col.addView(colorLabel);
+        LinearLayout shades = new LinearLayout(this);
+        shades.setOrientation(LinearLayout.HORIZONTAL);
+        shades.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT));
+        final int[] pickedColor = {Math.floorMod(store.colorIndex(slot),
+            SlotStore.PALETTE.length)};
+        List<TextView> shadeViews = new ArrayList<>();
+        for (int i = 0; i < SlotStore.PALETTE.length; i++) {
+            final int idx = i;
+            TextView dot = new TextView(this);
+            dot.setGravity(Gravity.CENTER);
+            dot.setContentDescription(SlotStore.PALETTE_NAMES[i]);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(40), dp(40));
+            dlp.setMargins(dp(4), 0, dp(4), 0);
+            dot.setLayoutParams(dlp);
+            dot.setOnClickListener(v -> {
+                pickedColor[0] = idx;
+                styleShades(shadeViews, pickedColor[0]);
+                editorAvatar.setAgent(store.avatarBitmap(slot),
+                    nameInput.getText().toString(), slot,
+                    SlotStore.PALETTE[idx], isRecent(slot));
+            });
+            shadeViews.add(dot);
+            shades.addView(dot);
+        }
+        styleShades(shadeViews, pickedColor[0]);
+        col.addView(shades);
+
+        // Pic actions.
+        col.addView(editorButton("Change pic from gallery", false, v -> {
+            pickGalleryPic(slot);
+        }));
+        col.addView(editorButton("Use fetched pic (animated if available)", false, v -> {
+            try { store.customAvatarFile(slot).delete(); } catch (Throwable ignored) { }
+            refreshEditorAvatar(slot, nameInput.getText().toString());
+            buildGrid();
+            teamPage.refreshAll();
+            TopToast.show(this, "Using fetched pic for " + store.name(slot), false);
+        }));
+        col.addView(editorButton("Remove profile pic", false, v -> {
+            try { store.customAvatarFile(slot).delete(); } catch (Throwable ignored) { }
+            try { store.autoAvatarFile(slot).delete(); } catch (Throwable ignored) { }
+            store.deleteAnimatedAvatar(slot);
+            refreshEditorAvatar(slot, nameInput.getText().toString());
+            buildGrid();
+            teamPage.refreshAll();
+        }));
+
+        // Save.
+        col.addView(editorButton("Save profile", true, v -> {
+            String n = nameInput.getText().toString().trim();
+            if (n.isEmpty()) store.clearManualName(slot);
+            else store.setName(slot, n);
+            store.setRole(slot, roleInput.getText().toString().trim());
+            store.setColorIndex(slot, pickedColor[0]);
+            buildGrid();
+            teamPage.refreshAll();
+            dialog.dismiss();
+            TopToast.show(this, "Profile saved", false);
+        }));
+
+        // Secondary actions.
+        col.addView(editorButton("Open slot", false, v -> {
+            dialog.dismiss();
+            openSlot(slot, null);
+        }));
+        col.addView(editorButton("Close slot (free RAM)", false, v -> {
+            dialog.dismiss();
+            openSlot(slot, "close");
+            TopToast.show(this, "Closing " + store.name(slot), false);
+        }));
+        col.addView(editorButton("Reset slot (wipe login + site data)", false, v -> {
+            dialog.dismiss();
+            confirmReset(slot);
+        }));
+
+        scroll.addView(col);
+        dialog.setContentView(scroll);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
+                Color.TRANSPARENT));
+            window.setGravity(Gravity.BOTTOM);
+            window.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.WRAP_CONTENT);
+            window.setWindowAnimations(android.R.style.Animation_InputMethod);
+        }
+        dialog.setOnDismissListener(d -> {
+            if (editorDialog == dialog) { editorDialog = null; editorAvatar = null; }
+        });
+        dialog.show();
+    }
+
+    private void styleShades(List<TextView> dots, int picked) {
+        for (int i = 0; i < dots.size(); i++) {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setShape(GradientDrawable.OVAL);
+            bg.setColor(SlotStore.PALETTE[i]);
+            bg.setStroke(dp(i == picked ? 3 : 1),
+                i == picked ? Color.WHITE : Theme.BORDER);
+            dots.get(i).setBackground(ripple(bg));
+            dots.get(i).setText(i == picked ? "✓" : "");
+            double lum = 0.299 * Color.red(SlotStore.PALETTE[i])
+                + 0.587 * Color.green(SlotStore.PALETTE[i])
+                + 0.114 * Color.blue(SlotStore.PALETTE[i]);
+            dots.get(i).setTextColor(lum > 170 ? Color.rgb(11, 11, 16) : Color.WHITE);
+        }
+    }
+
+    private EditText editorField(String hint, String value) {
+        EditText input = new EditText(this);
+        input.setHint(hint);
+        input.setText(value);
+        input.setSingleLine(true);
+        input.setTextColor(Color.WHITE);
+        input.setHintTextColor(MUTED);
+        input.setTextSize(16);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(14));
+        bg.setColor(Theme.INPUT);
+        bg.setStroke(dp(1), Theme.BORDER);
+        input.setBackground(bg);
+        input.setPadding(dp(16), dp(13), dp(16), dp(13));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(5), 0, dp(5));
+        input.setLayoutParams(lp);
+        return input;
+    }
+
+    private Button editorButton(String label, boolean primary,
+                                View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(15);
+        b.setTextColor(Color.WHITE);
+        if (primary) b.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(14));
+        bg.setColor(primary ? Theme.ACCENT : Theme.CARD);
+        if (!primary) bg.setStroke(dp(1), Theme.BORDER);
+        b.setBackground(ripple(bg));
+        b.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(5), 0, dp(5));
+        b.setLayoutParams(lp);
+        b.setOnClickListener(listener);
+        return b;
+    }
+
+    private void refreshEditorAvatar(int slot, String name) {
+        if (editorAvatar != null && editorSlot == slot) {
+            editorAvatar.setAgent(store.avatarBitmap(slot),
+                name == null || name.trim().isEmpty() ? store.name(slot) : name,
+                slot, store.color(slot), isRecent(slot));
+        }
+    }
+
+    private void pickGalleryPic(int slot) {
+        gallerySlot = slot;
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("image/*");
+        try {
+            startActivityForResult(i, 2001);
+        } catch (Exception e) {
+            TopToast.show(this, "No gallery/file picker available", false);
+        }
+    }
+
+    private void removePic(int slot) {
+        boolean removed = false;
+        try { removed = store.customAvatarFile(slot).delete(); }
+        catch (Exception ignored) { }
+        TopToast.show(this, removed
+            ? "Gallery pic removed. Auto-grabbed pic (if any) will show."
+            : "No gallery pic set for " + store.name(slot), false);
+        buildGrid();
+        teamPage.refreshAll();
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != 2001 || resultCode != RESULT_OK || data == null
+                || data.getData() == null || gallerySlot < 1) return;
+        Uri uri = data.getData();
+        new Thread(() -> {
+            boolean ok = false;
+            try {
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    BitmapFactory.decodeStream(in, null, bounds);
+                }
+                if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    int sample = 1;
+                    while (Math.max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 512) {
+                        sample *= 2;
+                    }
+                    BitmapFactory.Options o = new BitmapFactory.Options();
+                    o.inSampleSize = sample;
+                    Bitmap bmp;
+                    try (InputStream in = getContentResolver().openInputStream(uri)) {
+                        bmp = BitmapFactory.decodeStream(in, null, o);
+                    }
+                    if (bmp != null) {
+                        try (InputStream in = getContentResolver().openInputStream(uri)) {
+                            android.media.ExifInterface exif =
+                                new android.media.ExifInterface(in);
+                            int orient = exif.getAttributeInt(
+                                android.media.ExifInterface.TAG_ORIENTATION,
+                                android.media.ExifInterface.ORIENTATION_NORMAL);
+                            int degrees = orient == android.media.ExifInterface.ORIENTATION_ROTATE_90 ? 90
+                                : orient == android.media.ExifInterface.ORIENTATION_ROTATE_180 ? 180
+                                : orient == android.media.ExifInterface.ORIENTATION_ROTATE_270 ? 270 : 0;
+                            if (degrees != 0) {
+                                android.graphics.Matrix m = new android.graphics.Matrix();
+                                m.postRotate(degrees);
+                                bmp = Bitmap.createBitmap(bmp, 0, 0,
+                                    bmp.getWidth(), bmp.getHeight(), m, true);
+                            }
+                        } catch (Throwable ignored) { }
+                        File out = store.customAvatarFile(gallerySlot);
+                        File tmp = new File(out.getParentFile(), out.getName() + ".tmp");
+                        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 88, fos);
+                        }
+                        if (!tmp.renameTo(out)) { out.delete(); tmp.renameTo(out); }
+                        ok = true;
+                    }
+                }
+            } catch (Throwable ignored) { }
+            final boolean success = ok;
+            runOnUiThread(() -> {
+                TopToast.show(this, success
+                    ? "Profile pic set for " + store.name(gallerySlot)
+                    : "Could not read that image", false);
+                buildGrid();
+                teamPage.refreshAll();
+                refreshEditorAvatar(gallerySlot, store.name(gallerySlot));
+            });
+        }).start();
+    }
+
+    private void changeColor(int slot) {
+        new AlertDialog.Builder(this)
+            .setTitle("Color for " + store.name(slot))
+            .setItems(SlotStore.PALETTE_NAMES, (d, which) -> {
+                store.setColorIndex(slot, which);
+                buildGrid();
+                teamPage.refreshAll();
+            }).show();
+    }
+
+    private void confirmReset(int slot) {
+        new AlertDialog.Builder(this)
+            .setTitle("Reset " + store.name(slot) + "?")
+            .setMessage("This wipes this slot's Muse login, cookies and site data. "
+                + "Other slots are not touched. You will need to log in again in this slot.")
+            .setPositiveButton("Reset", (d, w) -> openSlot(slot, "reset"))
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    /** Subtle touch feedback BOUNDED to the view shape (v9): the old
+     *  unbounded ripple drew a big circle around long-presses. Mask =
+     *  the background shape itself, or a plain rectangle for rows. */
+    static RippleDrawable ripple(android.graphics.drawable.Drawable bg) {
+        android.graphics.drawable.Drawable mask;
+        if (bg != null && bg.getConstantState() != null) {
+            mask = bg.getConstantState().newDrawable().mutate();
+        } else {
+            mask = new android.graphics.drawable.ColorDrawable(Color.WHITE);
+        }
+        return new RippleDrawable(
+            ColorStateList.valueOf(Color.argb(28, 255, 255, 255)), bg, mask);
+    }
+
+    // ---------- v18 weekly usage: toggle, profile section, chart ----------
+
+    private View buildUsageToggleRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(12), dp(16), dp(12));
+        row.setClickable(true);
+        row.setBackground(ripple(null));
+        FrameLayout iconView = new FrameLayout(this);
+        ImageView iconImg = Icons.view(this, R.drawable.ic_zap, Theme.ACCENT_LIGHT, 20);
+        FrameLayout.LayoutParams iilp = new FrameLayout.LayoutParams(dp(20), dp(20));
+        iilp.gravity = Gravity.CENTER;
+        iconImg.setLayoutParams(iilp);
+        iconView.addView(iconImg);
+        GradientDrawable ibg = new GradientDrawable();
+        ibg.setShape(GradientDrawable.OVAL);
+        ibg.setColor(Theme.CARD);
+        ibg.setStroke(dp(1), Theme.BORDER);
+        iconView.setBackground(ibg);
+        iconView.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(40)));
+        row.addView(iconView);
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(dp(14), 0, dp(8), 0);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView titleView = new TextView(this);
+        titleView.setText("Show weekly usage rings");
+        titleView.setTextColor(Color.WHITE);
+        titleView.setTextSize(16);
+        texts.addView(titleView);
+        TextView detailView = new TextView(this);
+        detailView.setText("Blue ring + % on each rail avatar, scraped "
+            + "from the Muse page when a slot opens. Unknown shows --%, "
+            + "never a made-up number. Long-press an agent for the "
+            + "7-day chart.");
+        detailView.setTextColor(MUTED);
+        detailView.setTextSize(13);
+        detailView.setLineSpacing(0, 1.3f);
+        texts.addView(detailView);
+        row.addView(texts);
+        usageToggle = new android.widget.Switch(this);
+        usageToggle.setChecked(UsageStore.showRings(this));
+        usageToggle.setThumbTintList(ColorStateList.valueOf(Color.WHITE));
+        usageToggle.setTrackTintList(new ColorStateList(
+            new int[][]{new int[]{android.R.attr.state_checked},
+                new int[]{-android.R.attr.state_checked}},
+            new int[]{Theme.ACCENT, Theme.BORDER}));
+        usageToggle.setContentDescription("Show weekly usage rings");
+        usageToggle.setOnCheckedChangeListener((button, checked) -> {
+            if (usageToggleSyncing) return;
+            UsageStore.setShowRings(this, checked);
+            buildGrid();
+            TopToast.show(this, checked
+                ? "Weekly usage rings on"
+                : "Weekly usage rings off — plain avatars", false);
+        });
+        row.addView(usageToggle);
+        row.setOnClickListener(v -> usageToggle.setChecked(
+            !usageToggle.isChecked()));
+        return row;
+    }
+
+    /** Long-press profile sheet usage section: big ring, used/remaining,
+     *  reset, 7-day snapshot chart, updated-ago, Refresh. */
+    private View buildUsageSection(int slot,
+                                   android.app.Dialog dialog) {
+        UsageStore.Entry e = UsageStore.get(this, slot);
+        LinearLayout section = new LinearLayout(this);
+        section.setOrientation(LinearLayout.VERTICAL);
+        section.setPadding(dp(14), dp(12), dp(14), dp(12));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(16));
+        bg.setColor(Theme.CARD);
+        bg.setStroke(dp(1), Theme.BORDER);
+        section.setBackground(bg);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        slp.setMargins(0, dp(6), 0, dp(6));
+        section.setLayoutParams(slp);
+
+        TextView title = new TextView(this);
+        title.setText("Weekly usage");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(15);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        section.addView(title);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setPadding(0, dp(8), 0, dp(4));
+        UsageRingView ring = new UsageRingView(this);
+        ring.setPercent(e.percent);
+        ring.setLayoutParams(new LinearLayout.LayoutParams(dp(92), dp(92)));
+        top.addView(ring);
+
+        LinearLayout stats = new LinearLayout(this);
+        stats.setOrientation(LinearLayout.VERTICAL);
+        stats.setPadding(dp(14), 0, 0, 0);
+        stats.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        stats.addView(usageStatLine("Used", e.percentLabel()));
+        stats.addView(usageStatLine("Remaining", e.remainingLabel()));
+        stats.addView(usageStatLine("Resets",
+            e.reset.isEmpty() ? "unknown" : e.reset));
+        String updated = e.updated > 0
+            ? "updated " + DateUtils.getRelativeTimeSpanString(e.updated,
+                System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
+            : (e.lastAttempt > 0
+                ? "not found on page yet — see Diagnostics"
+                : "not checked yet — open the slot or tap Refresh");
+        TextView upd = new TextView(this);
+        upd.setText(updated);
+        upd.setTextColor(MUTED);
+        upd.setTextSize(12);
+        upd.setPadding(0, dp(4), 0, 0);
+        stats.addView(upd);
+        top.addView(stats);
+        section.addView(top);
+
+        section.addView(buildUsageChart(e));
+
+        Button refresh = editorButton("Refresh usage (opens slot)",
+            false, v -> {
+                dialog.dismiss();
+                TopToast.show(this, "Opening " + store.name(slot)
+                    + " to read weekly usage…", false);
+                openSlot(slot, "usage");
+            });
+        section.addView(refresh);
+        return section;
+    }
+
+    private View usageStatLine(String label, String value) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setTextColor(MUTED);
+        l.setTextSize(13);
+        l.setLayoutParams(new LinearLayout.LayoutParams(dp(86),
+            LinearLayout.LayoutParams.WRAP_CONTENT));
+        row.addView(l);
+        TextView v = new TextView(this);
+        v.setText(value);
+        v.setTextColor(Color.WHITE);
+        v.setTextSize(13);
+        v.setTypeface(Typeface.DEFAULT_BOLD);
+        row.addView(v);
+        return row;
+    }
+
+    /** 7-day bars from znode's own daily snapshots. Empty days are
+     *  honest: gray stub + "--", never interpolated. */
+    private View buildUsageChart(UsageStore.Entry e) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(0, dp(8), 0, dp(2));
+        TextView label = new TextView(this);
+        label.setText("Last 7 days (znode snapshots)");
+        label.setTextColor(MUTED);
+        label.setTextSize(12);
+        wrap.addView(label);
+
+        LinearLayout bars = new LinearLayout(this);
+        bars.setOrientation(LinearLayout.HORIZONTAL);
+        bars.setGravity(Gravity.BOTTOM);
+        bars.setPadding(0, dp(8), 0, 0);
+        java.util.List<Object[]> days = UsageStore.last7Days(e);
+        for (Object[] day : days) {
+            int p = (Integer) day[1];
+            long ts = (Long) day[2];
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
+            col.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView val = new TextView(this);
+            val.setText(p >= 0 ? p + "%" : "--");
+            val.setTextColor(p >= 0 ? Color.WHITE : MUTED);
+            val.setTextSize(10);
+            val.setGravity(Gravity.CENTER);
+            col.addView(val);
+
+            View bar = new View(this);
+            GradientDrawable bbg = new GradientDrawable();
+            bbg.setCornerRadius(dp(4));
+            if (p >= 0) {
+                bbg.setColor(Theme.ACCENT);
+            } else {
+                bbg.setColor(Color.TRANSPARENT);
+                bbg.setStroke(dp(1), Theme.BORDER);
+            }
+            bar.setBackground(bbg);
+            int barH = p >= 0 ? Math.max(dp(6), dp(56) * p / 100) : dp(6);
+            LinearLayout.LayoutParams blp =
+                new LinearLayout.LayoutParams(dp(20), barH);
+            blp.setMargins(0, dp(4), 0, dp(4));
+            bar.setLayoutParams(blp);
+            bar.setContentDescription(p >= 0
+                ? p + " percent used" : "no snapshot");
+            col.addView(bar);
+
+            TextView dow = new TextView(this);
+            dow.setText(new SimpleDateFormat("EEE", Locale.getDefault())
+                .format(new Date(ts)));
+            dow.setTextColor(MUTED);
+            dow.setTextSize(10);
+            dow.setGravity(Gravity.CENTER);
+            col.addView(dow);
+            bars.addView(col);
+        }
+        wrap.addView(bars);
+        return wrap;
+    }
+
+    // ---------- v18 session probe (About entry) ----------
+
+    private void probePickSlot() {
+        List<Integer> slots = namedSlots();
+        if (slots.isEmpty()) {
+            TopToast.show(this, "Connect an agent first (tap + in the "
+                + "rail and log in), then run the probe.", true);
+            return;
+        }
+        String[] labels = new String[slots.size()];
+        for (int i = 0; i < slots.size(); i++) {
+            labels[i] = store.name(slots.get(i))
+                + "  (slot " + slots.get(i) + ")";
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Probe: team session — pick agent")
+            .setItems(labels, (d, which) -> probeNameDialog(slots.get(which)))
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void probeNameDialog(int slot) {
+        EditText input = new EditText(this);
+        input.setText("znodeTest");
+        input.setSingleLine(true);
+        input.setSelectAllOnFocus(true);
+        input.setTextColor(Color.WHITE);
+        input.setHint("Test session name");
+        input.setHintTextColor(MUTED);
+        int pad = dp(20);
+        input.setPadding(pad, dp(12), pad, dp(4));
+        new AlertDialog.Builder(this)
+            .setTitle("Probe on " + store.name(slot))
+            .setMessage("znode will, inside this slot's Muse page:\n"
+                + "1. Find the new-session control\n"
+                + "2. Create a session and try to rename it\n"
+                + "3. Save its link, leave, reopen and verify it\n"
+                + "4. Only if verified, send one probe message:\n"
+                + "   \"[znode probe] Reply with one line: probe ok\"\n"
+                + "5. Create a same-name twin and check the saved "
+                + "link still opens the first session\n\n"
+                + "A live checklist shows in the slot. Nothing is sent "
+                + "into an unverified session. This uses a little of "
+                + store.name(slot) + "'s usage for the probe reply.")
+            .setView(input)
+            .setPositiveButton("Run probe", (d, w) -> {
+                String name = input.getText().toString().trim();
+                if (name.isEmpty()) name = "znodeTest";
+                if (name.length() > 40) name = name.substring(0, 40);
+                startProbe(slot, name);
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void startProbe(int slot, String name) {
+        JSONObject existing = ProbeStore.readJson(
+            ProbeStore.stateFile(this, slot));
+        if (existing != null
+                && "running".equals(existing.optString("summary"))
+                && System.currentTimeMillis()
+                    - existing.optLong("started", 0L) < 10L * 60 * 1000) {
+            TopToast.show(this, "A probe is already running for "
+                + store.name(slot) + " — opening its checklist.", true);
+            openSlot(slot, "probe");
+            return;
+        }
+        try {
+            long runId = System.currentTimeMillis();
+            JSONObject req = new JSONObject();
+            req.put("slot", slot);
+            req.put("name", name);
+            req.put("runId", runId);
+            req.put("ts", runId);
+            ProbeStore.writeJson(ProbeStore.requestFile(this, slot), req);
+            ProbeStore.writeJson(ProbeStore.stateFile(this, slot),
+                ProbeStore.newState(slot, name, runId));
+            Diagnostics.log("probe requested slot" + slot
+                + " name='" + name + "'");
+        } catch (Throwable e) {
+            Diagnostics.log("probe request failed: " + e);
+            TopToast.show(this, "Could not start probe", true);
+            return;
+        }
+        openSlot(slot, "probe");
+    }
+
+    /** Last probe checklist (any slot, newest) for About. */
+    private void refreshProbeStatus() {
+        if (probeStatusView == null) return;
+        try {
+            JSONObject best = null;
+            long bestTs = -1;
+            for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+                JSONObject st = ProbeStore.readJson(
+                    ProbeStore.stateFile(this, s));
+                if (st == null) continue;
+                long ts = Math.max(st.optLong("started", 0L),
+                    st.optLong("finished", 0L));
+                if (ts > bestTs) { bestTs = ts; best = st; }
+            }
+            probeStatusView.setText(best == null
+                ? "No probe run yet. Tap \"Probe: team session\" above, "
+                    + "pick javri first, and watch the checklist in the slot."
+                : ProbeStore.checklistText(best));
+        } catch (Throwable e) {
+            probeStatusView.setText("(probe status unavailable)");
+        }
+    }
+
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+}

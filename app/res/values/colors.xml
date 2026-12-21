@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#0B0B10</color>
+    <color name="znode_bg">#0B0B10</color>
+    <color name="znode_accent">#2B3BFF</color>
+</resources>

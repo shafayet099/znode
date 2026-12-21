@@ -1,0 +1,2011 @@
+package com.shafayat.javrimulti;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.text.format.DateUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Team chat v10 — a normal friendly chat (Telegram/WhatsApp-like, original
+ * code): header with stacked member avatars + live "thinking" subtitle,
+ * message bubbles (mine right/blue, agents left with avatar+name), date
+ * separators, typing bubble, slim composer with a mode chip (Ask team /
+ * Relay / @Mention bottom sheet), @-autocomplete, starter prompts, pinned
+ * open-tasks bar, team info + tasks sheets, per-team drafts, in-team
+ * search, long-press copy/react/retry/delete.
+ * Orchestration unchanged from v3-v9: one member at a time is launched in
+ * its slot with a team message file; the slot injects it into Muse,
+ * collects the reply, writes a result file and returns here. Honest
+ * statuses; never invents a reply.
+ */
+public class TeamPage {
+    public interface Host {
+        void launchSlotForTeam(int slot);
+        void openSlotNormal(int slot);
+        void openLinkedSession(int slot, String url);
+        void editAgentProfile(int slot);
+        void teamMenu(String teamId);
+        void renameTeam(String teamId);
+        void editTeamMembers(String teamId);
+        void deleteTeam(String teamId);
+        void goBack();
+        void onTeamDataChanged();
+    }
+
+    private final Activity act;
+    private final SlotStore store;
+    private final TeamStore team;
+    private final Host host;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    private FrameLayout headerAvatars;
+    private TextView titleView;
+    private TextView subView;
+    private TextView tasksBar;
+    private LinearLayout searchBanner;
+    private LinearLayout timelineBox;
+    private ScrollView timelineScroll;
+    private LinearLayout typingBar;
+    private TextView typingText;
+    private LinearLayout mentionScrollWrap;
+    private LinearLayout mentionRow;
+    private LinearLayout autoRow;
+    private TextView modeChip;
+    private EditText composer;
+    private FrameLayout sendButton;
+    private LinearLayout tasksSheetBox;
+
+    private String teamId = TeamStore.DEFAULT_TEAM_ID;
+    private String mode = "ask"; // ask | relay | mention
+    private final boolean[] selected = new boolean[SlotStore.SLOT_COUNT + 1];
+    private int mentionTarget = 1;
+    private String searchQuery = "";
+    private String draftLoadedFor = null;
+    private int typingDots = 1;
+    private boolean typingAnimating = false;
+
+    private static final Pattern MENTION_TAIL =
+        Pattern.compile("(?:^|\\s)@([A-Za-z0-9_]*)$");
+
+    public TeamPage(Activity act, SlotStore store, TeamStore team, Host host) {
+        this.act = act;
+        this.store = store;
+        this.team = team;
+        this.host = host;
+        JSONObject first = team.firstTeam();
+        if (first != null) teamId = first.optString("id", TeamStore.DEFAULT_TEAM_ID);
+        resetSelection();
+    }
+
+    public String currentTeamId() { return teamId; }
+
+    public void setTeam(String id) {
+        saveDraft();
+        if (id != null && team.teamById(id) != null) teamId = id;
+        resetSelection();
+        searchQuery = "";
+        draftLoadedFor = null;
+        if (titleView != null) refreshAll();
+    }
+
+    private void resetSelection() {
+        for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) selected[s] = false;
+        for (int s : team.membersOf(teamId)) {
+            if (store.isNamedAgent(s)) selected[s] = true;
+        }
+        mentionTarget = 1;
+        for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+            if (selected[s]) { mentionTarget = s; break; }
+        }
+    }
+
+    private int memberCount() {
+        int n = 0;
+        for (int s : team.membersOf(teamId)) if (store.isNamedAgent(s)) n++;
+        return n;
+    }
+
+    private List<Integer> namedMembers() {
+        List<Integer> out = new ArrayList<>();
+        for (int s : team.membersOf(teamId)) if (store.isNamedAgent(s)) out.add(s);
+        return out;
+    }
+
+    private boolean isMember(int slot) {
+        return team.membersOf(teamId).contains(slot) && store.isNamedAgent(slot);
+    }
+
+    private boolean isRecent(int slot) {
+        long opened = store.lastOpened(slot);
+        return store.isNamedAgent(slot) && opened > 0
+            && System.currentTimeMillis() - opened < 30L * 60 * 1000;
+    }
+
+    // ---------- Build UI ----------
+
+    public View build() {
+        LinearLayout root = new LinearLayout(act);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.TOP);
+        root.setBackgroundColor(Theme.BG);
+
+        // Normal-chat header: back | stacked avatars | name+subtitle | ⋮
+        LinearLayout header = new LinearLayout(act);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBackgroundColor(Theme.SURFACE);
+        header.setPadding(dp(4), dp(6), dp(4), dp(6));
+        header.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        FrameLayout back = new FrameLayout(act);
+        ImageView backIcon = Icons.view(act, R.drawable.ic_arrow_left, Color.WHITE, 22);
+        FrameLayout.LayoutParams bilp = new FrameLayout.LayoutParams(dp(22), dp(22));
+        bilp.gravity = Gravity.CENTER;
+        backIcon.setLayoutParams(bilp);
+        back.addView(backIcon);
+        back.setContentDescription("Back to chats");
+        back.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        back.setBackground(MainActivity.ripple(null));
+        back.setOnClickListener(v -> host.goBack());
+        header.addView(back);
+
+        LinearLayout headTap = new LinearLayout(act);
+        headTap.setOrientation(LinearLayout.HORIZONTAL);
+        headTap.setGravity(Gravity.CENTER_VERTICAL);
+        headTap.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        headTap.setBackground(MainActivity.ripple(null));
+        headTap.setOnClickListener(v -> showTeamInfo());
+        // v20: long-press team header = team options (search/tasks/
+        // info/clear); tap stays team info.
+        headTap.setOnLongClickListener(v -> { overflowMenu(); return true; });
+        headerAvatars = new FrameLayout(act);
+        headTap.addView(headerAvatars);
+        LinearLayout headTexts = new LinearLayout(act);
+        headTexts.setOrientation(LinearLayout.VERTICAL);
+        headTexts.setPadding(dp(10), 0, dp(6), 0);
+        headTexts.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        titleView = text("Team Room", 17, true, Color.WHITE);
+        titleView.setMaxLines(1);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        headTexts.addView(titleView);
+        subView = text("", 12, false, Theme.MUTED);
+        subView.setMaxLines(1);
+        subView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        headTexts.addView(subView);
+        headTap.addView(headTexts);
+        header.addView(headTap);
+
+        FrameLayout menu = new FrameLayout(act);
+        ImageView menuIcon = Icons.view(act, R.drawable.ic_ellipsis_vertical,
+            Theme.MUTED, 22);
+        FrameLayout.LayoutParams milp = new FrameLayout.LayoutParams(dp(22), dp(22));
+        milp.gravity = Gravity.CENTER;
+        menuIcon.setLayoutParams(milp);
+        menu.addView(menuIcon);
+        menu.setContentDescription("Team options");
+        menu.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        menu.setBackground(MainActivity.ripple(null));
+        menu.setOnClickListener(v -> overflowMenu());
+        header.addView(menu);
+        root.addView(header);
+
+        // Pinned open-tasks bar (only when open tasks exist).
+        tasksBar = text("", 13, true, Theme.ACCENT_LIGHT);
+        tasksBar.setGravity(Gravity.CENTER);
+        tasksBar.setPadding(dp(12), dp(8), dp(12), dp(8));
+        tasksBar.setBackgroundColor(Theme.CARD);
+        tasksBar.setOnClickListener(v -> showTasksSheet());
+        tasksBar.setVisibility(View.GONE);
+        root.addView(tasksBar);
+
+        // Search banner (visible while filtering).
+        searchBanner = new LinearLayout(act);
+        searchBanner.setOrientation(LinearLayout.HORIZONTAL);
+        searchBanner.setGravity(Gravity.CENTER_VERTICAL);
+        searchBanner.setBackgroundColor(Theme.CARD);
+        searchBanner.setPadding(dp(14), dp(6), dp(8), dp(6));
+        searchBanner.setVisibility(View.GONE);
+        root.addView(searchBanner);
+
+        timelineScroll = new ScrollView(act);
+        timelineScroll.setFillViewport(true);
+        timelineScroll.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        timelineBox = new LinearLayout(act);
+        timelineBox.setOrientation(LinearLayout.VERTICAL);
+        timelineBox.setPadding(dp(12), dp(10), dp(12), dp(12));
+        timelineBox.setLayoutParams(new android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT));
+        timelineScroll.addView(timelineBox);
+        root.addView(timelineScroll);
+
+        root.addView(buildComposer());
+        refreshAll();
+        return root;
+    }
+
+    private View buildComposer() {
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setBackgroundColor(Theme.SURFACE);
+        col.setPadding(dp(10), dp(6), dp(10), dp(9));
+
+        // Typing bar: "javri is thinking…" + small cancel.
+        typingBar = new LinearLayout(act);
+        typingBar.setOrientation(LinearLayout.HORIZONTAL);
+        typingBar.setGravity(Gravity.CENTER_VERTICAL);
+        typingBar.setPadding(dp(6), dp(2), dp(2), dp(6));
+        typingBar.setVisibility(View.GONE);
+        typingText = text("", 13, true, Theme.ACCENT_LIGHT);
+        typingText.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        typingBar.addView(typingText);
+        TextView cancel = text("Cancel", 13, true, Theme.MUTED);
+        cancel.setPadding(dp(10), dp(4), dp(6), dp(4));
+        cancel.setBackground(MainActivity.ripple(null));
+        cancel.setOnClickListener(v -> cancelJob());
+        typingBar.addView(cancel);
+        col.addView(typingBar);
+
+        // @-autocomplete row (while typing @name).
+        autoRow = new LinearLayout(act);
+        autoRow.setOrientation(LinearLayout.HORIZONTAL);
+        autoRow.setVisibility(View.GONE);
+        col.addView(autoRow);
+
+        // Member chips: only in @Mention mode (no clutter otherwise).
+        HorizontalScrollView hscroll = new HorizontalScrollView(act);
+        hscroll.setHorizontalScrollBarEnabled(false);
+        mentionRow = new LinearLayout(act);
+        mentionRow.setOrientation(LinearLayout.HORIZONTAL);
+        mentionRow.setPadding(0, dp(2), dp(16), dp(6));
+        hscroll.addView(mentionRow);
+        mentionScrollWrap = new LinearLayout(act);
+        mentionScrollWrap.setOrientation(LinearLayout.VERTICAL);
+        mentionScrollWrap.addView(hscroll);
+        mentionScrollWrap.setVisibility(View.GONE);
+        col.addView(mentionScrollWrap);
+
+        // Composer row: mode chip | rounded input | round send.
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.BOTTOM);
+
+        modeChip = text("Ask team", 12, true, Theme.ACCENT_LIGHT);
+        modeChip.setGravity(Gravity.CENTER);
+        modeChip.setPadding(dp(10), dp(9), dp(10), dp(9));
+        GradientDrawable chipBg = new GradientDrawable();
+        chipBg.setCornerRadius(dp(18));
+        chipBg.setColor(Theme.INPUT);
+        chipBg.setStroke(dp(1), Theme.BORDER);
+        modeChip.setBackground(MainActivity.ripple(chipBg));
+        LinearLayout.LayoutParams mclp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mclp.setMargins(0, 0, dp(7), dp(3));
+        modeChip.setLayoutParams(mclp);
+        modeChip.setOnClickListener(v -> showModeSheet());
+        row.addView(modeChip);
+
+        composer = new EditText(act);
+        composer.setHint("Message team…");
+        composer.setTextColor(Color.WHITE);
+        composer.setHintTextColor(Theme.MUTED);
+        composer.setTextSize(15);
+        composer.setMinLines(1);
+        composer.setMaxLines(4);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(22));
+        bg.setColor(Theme.INPUT);
+        bg.setStroke(dp(1), Theme.BORDER);
+        composer.setBackground(bg);
+        composer.setPadding(dp(16), dp(11), dp(16), dp(11));
+        composer.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        composer.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void afterTextChanged(Editable s) {
+                saveDraft();
+                refreshSendState();
+                refreshAutocomplete();
+            }
+        });
+        composer.setOnFocusChangeListener((v, hasFocus) -> {
+            if (hasFocus) scrollToBottom();
+        });
+        row.addView(composer);
+
+        sendButton = new FrameLayout(act);
+        ImageView sendIcon = Icons.view(act, R.drawable.ic_arrow_up, Color.WHITE, 22);
+        sendIcon.setTag("icon");
+        FrameLayout.LayoutParams siilp = new FrameLayout.LayoutParams(dp(22), dp(22));
+        siilp.gravity = Gravity.CENTER;
+        sendIcon.setLayoutParams(siilp);
+        sendButton.addView(sendIcon);
+        sendButton.setContentDescription("Send to team");
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        slp.setMargins(dp(8), 0, 0, 0);
+        sendButton.setLayoutParams(slp);
+        sendButton.setOnClickListener(v -> startChatJob());
+        row.addView(sendButton);
+        col.addView(row);
+        return col;
+    }
+
+    private void refreshSendState() {
+        if (sendButton == null || composer == null) return;
+        boolean hasText = composer.getText().toString().trim().length() > 0;
+        boolean jobRunning = team.pendingJob() != null;
+        boolean enabled = hasText && !jobRunning;
+        GradientDrawable sbg = new GradientDrawable();
+        sbg.setShape(GradientDrawable.OVAL);
+        sbg.setColor(enabled ? Theme.ACCENT_SOFT : Theme.INPUT);
+        if (!enabled) sbg.setStroke(dp(1), Theme.BORDER);
+        sendButton.setBackground(MainActivity.ripple(sbg));
+        View sIcon = sendButton.findViewWithTag("icon");
+        if (sIcon instanceof ImageView) Icons.tint((ImageView) sIcon,
+            enabled ? Color.WHITE : Theme.MUTED);
+        sendButton.setEnabled(enabled);
+    }
+
+    private void scrollToBottom() {
+        if (timelineScroll != null) {
+            timelineScroll.post(() -> timelineScroll.fullScroll(View.FOCUS_DOWN));
+        }
+    }
+
+    // ---------- Drafts (per team) ----------
+
+    private SharedPreferences drafts() {
+        return act.getSharedPreferences("znode_team_drafts", Context.MODE_PRIVATE);
+    }
+
+    private void saveDraft() {
+        if (composer == null || draftLoadedFor == null) return;
+        try {
+            drafts().edit().putString("draft_" + teamId,
+                composer.getText().toString()).apply();
+        } catch (Throwable ignored) { }
+    }
+
+    private void loadDraftIfNeeded() {
+        if (composer == null || teamId.equals(draftLoadedFor)) return;
+        draftLoadedFor = teamId;
+        String draft = "";
+        try { draft = drafts().getString("draft_" + teamId, ""); }
+        catch (Throwable ignored) { }
+        composer.setText(draft == null ? "" : draft);
+        composer.setSelection(composer.getText().length());
+    }
+
+    private void clearDraft() {
+        try { drafts().edit().remove("draft_" + teamId).apply(); }
+        catch (Throwable ignored) { }
+    }
+
+    // ---------- Header / overflow / sheets ----------
+
+    private void overflowMenu() {
+        String[] items = {"Search in this team", "Tasks", "Team info",
+            "Rename team", "Edit members", "Delete team",
+            "Clear chat history"};
+        new AlertDialog.Builder(act)
+            .setTitle(team.teamName(teamId))
+            .setItems(items, (d, which) -> {
+                if (which == 0) searchDialog();
+                else if (which == 1) showTasksSheet();
+                else if (which == 2) showTeamInfo();
+                else if (which == 3) host.renameTeam(teamId);
+                else if (which == 4) host.editTeamMembers(teamId);
+                else if (which == 5) host.deleteTeam(teamId);
+                else new AlertDialog.Builder(act)
+                    .setTitle("Clear " + team.teamName(teamId) + " history?")
+                    .setMessage("This team's messages on this phone are "
+                        + "deleted. Tasks stay.")
+                    .setPositiveButton("Clear", (dd, w) -> {
+                        team.clearTimeline(teamId);
+                        refreshTimeline();
+                        host.onTeamDataChanged();
+                    })
+                    .setNegativeButton("Cancel", null).show();
+            }).show();
+    }
+
+    private void searchDialog() {
+        EditText input = new EditText(act);
+        input.setHint("Search messages…");
+        input.setSingleLine(true);
+        input.setText(searchQuery);
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(8), dp(20), 0);
+        col.addView(input);
+        new AlertDialog.Builder(act)
+            .setTitle("Search in " + team.teamName(teamId))
+            .setView(col)
+            .setPositiveButton("Search", (d, w) -> {
+                searchQuery = input.getText().toString().trim();
+                refreshSearchBanner();
+                refreshTimeline();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void refreshSearchBanner() {
+        if (searchBanner == null) return;
+        searchBanner.removeAllViews();
+        if (searchQuery.isEmpty()) {
+            searchBanner.setVisibility(View.GONE);
+            return;
+        }
+        searchBanner.setVisibility(View.VISIBLE);
+        ImageView searchIcon = Icons.view(act, R.drawable.ic_search,
+            Theme.ACCENT_LIGHT, 18);
+        LinearLayout.LayoutParams scilp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        scilp.setMargins(0, 0, dp(8), 0);
+        searchIcon.setLayoutParams(scilp);
+        searchBanner.addView(searchIcon);
+        TextView label = text("“" + searchQuery + "”", 13, true,
+            Theme.ACCENT_LIGHT);
+        label.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        searchBanner.addView(label);
+        TextView clear = text("Clear", 13, true, Theme.MUTED);
+        clear.setPadding(dp(10), dp(4), dp(6), dp(4));
+        clear.setBackground(MainActivity.ripple(null));
+        clear.setOnClickListener(v -> {
+            searchQuery = "";
+            refreshSearchBanner();
+            refreshTimeline();
+        });
+        searchBanner.addView(clear);
+    }
+
+    private void showTeamInfo() {
+        final AlertDialog[] holder = new AlertDialog[1];
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(14), dp(20), dp(8));
+
+        FrameLayout stack = stackedAvatars(52, 20);
+        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, dp(52));
+        stlp.gravity = Gravity.CENTER_HORIZONTAL;
+        stack.setLayoutParams(stlp);
+        col.addView(stack);
+
+        TextView name = text(team.teamName(teamId), 19, true, Color.WHITE);
+        name.setGravity(Gravity.CENTER);
+        name.setPadding(0, dp(10), 0, 0);
+        col.addView(name);
+        int n = memberCount();
+        TextView sub = text(n + (n == 1 ? " member" : " members")
+            + "  •  " + openTaskCount() + " open tasks",
+            13, false, Theme.MUTED);
+        sub.setGravity(Gravity.CENTER);
+        sub.setPadding(0, dp(2), 0, dp(10));
+        col.addView(sub);
+
+        for (int s : namedMembers()) {
+            final int slot = s;
+            LinearLayout row = new LinearLayout(act);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(6), dp(7), dp(6), dp(7));
+            row.setBackground(MainActivity.ripple(null));
+            AvatarView avatar = new AvatarView(act);
+            avatar.setAgent(store.avatarBitmap(slot), store.name(slot), slot,
+                store.color(slot), isRecent(slot));
+            avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(42), dp(42)));
+            row.addView(avatar);
+            LinearLayout texts = new LinearLayout(act);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setPadding(dp(12), 0, dp(8), 0);
+            texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            texts.addView(text(store.name(slot), 15, true, Color.WHITE));
+            String role = store.role(slot).trim();
+            long opened = store.lastOpened(slot);
+            String status = isRecent(slot) ? "online"
+                : opened > 0 ? "last opened " + DateUtils.getRelativeTimeSpanString(
+                    opened, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
+                : "not opened yet";
+            JSONObject link = TeamLinkStore.get(act, teamId, slot,
+                team.teamName(teamId));
+            String sessionStatus = link == null
+                ? "session auto-setup on first message"
+                : "session linked (" + link.optString("source", "manual") + ")";
+            texts.addView(text((role.isEmpty() ? "" : role + "  •  ") + status,
+                12, false, isRecent(slot) ? Theme.ACCENT_LIGHT : Theme.MUTED));
+            texts.addView(text(sessionStatus, 12, true,
+                link == null ? Theme.MUTED : Theme.ACCENT_LIGHT));
+            row.addView(texts);
+            row.setOnClickListener(v -> host.openSlotNormal(slot));
+            row.setOnLongClickListener(v -> {
+                host.editAgentProfile(slot);
+                return true;
+            });
+            col.addView(row);
+            LinearLayout linkRow = new LinearLayout(act);
+            linkRow.setOrientation(LinearLayout.HORIZONTAL);
+            linkRow.setPadding(dp(54), 0, dp(6), dp(8));
+            if (link != null) {
+                final String linkUrl = link.optString("url");
+                Button open = smallButton("Open session");
+                open.setOnClickListener(v -> host.openLinkedSession(slot, linkUrl));
+                linkRow.addView(open);
+                Button unlink = smallButton("Unlink");
+                unlink.setOnClickListener(v -> {
+                    TeamLinkStore.remove(act, teamId, slot);
+                    Diagnostics.log("team-link removed team="
+                        + team.teamName(teamId) + " slot" + slot);
+                    TopToast.show(act, store.name(slot)
+                        + " unlinked from " + team.teamName(teamId), false);
+                    if (holder[0] != null) holder[0].dismiss();
+                    showTeamInfo();
+                });
+                linkRow.addView(unlink);
+                Button reset = smallButton("Reset session");
+                reset.setOnClickListener(v -> new AlertDialog.Builder(act)
+                    .setTitle("Reset " + store.name(slot) + "'s team session?")
+                    .setMessage("znode forgets the linked session and the "
+                        + "charter flag. The session itself stays in "
+                        + store.name(slot) + "'s account. Link a fresh "
+                        + "session from their slot menu, or just send a team message and znode auto-creates one.")
+                    .setPositiveButton("Reset", (dd, w) -> {
+                        TeamLinkStore.remove(act, teamId, slot);
+                        Diagnostics.log("team-link reset team="
+                            + team.teamName(teamId) + " slot" + slot);
+                        if (holder[0] != null) holder[0].dismiss();
+                        showTeamInfo();
+                    })
+                    .setNegativeButton("Cancel", null).show());
+                linkRow.addView(reset);
+            } else {
+                Button how = smallButton("Auto-setup / link");
+                how.setOnClickListener(v -> new AlertDialog.Builder(act)
+                    .setTitle("Link " + store.name(slot) + "'s session")
+                    .setMessage("Nothing to do: on the first team "
+                        + "message znode creates the dedicated session "
+                        + "in " + store.name(slot) + "'s account "
+                        + "automatically. Manual option: open their "
+                        + "slot, open a side chat, then ⋮ menu > Link "
+                        + "this session to a team…")
+                    .setPositiveButton("Open slot",
+                        (dd, w) -> host.openSlotNormal(slot))
+                    .setNegativeButton("Later", null).show());
+                linkRow.addView(how);
+            }
+            col.addView(linkRow);
+        }
+        if (memberCount() == 0) {
+            col.addView(text("No members yet — edit members to add agents.",
+                13, false, Theme.MUTED));
+        }
+
+        ScrollView scroll = new ScrollView(act);
+        scroll.addView(col);
+        AlertDialog dialog = new AlertDialog.Builder(act)
+            .setView(scroll)
+            .setPositiveButton("Done", null)
+            .setNeutralButton("Edit members",
+                (d, w) -> host.editTeamMembers(teamId))
+            .setNegativeButton("More…", (d, w) -> host.teamMenu(teamId))
+            .create();
+        holder[0] = dialog;
+        dialog.show();
+    }
+
+    private FrameLayout stackedAvatars(int sizeDp, int overlapDp) {
+        FrameLayout stack = new FrameLayout(act);
+        List<Integer> members = namedMembers();
+        int shown = Math.min(3, members.size());
+        int step = sizeDp - overlapDp;
+        int width = shown == 0 ? sizeDp : sizeDp + (shown - 1) * step;
+        stack.setLayoutParams(new LinearLayout.LayoutParams(dp(width), dp(sizeDp)));
+        if (shown == 0) {
+            FrameLayout none = new FrameLayout(act);
+            ImageView noneIcon = Icons.view(act, R.drawable.ic_plus,
+                Theme.ACCENT_LIGHT, 20);
+            FrameLayout.LayoutParams nilp = new FrameLayout.LayoutParams(dp(20), dp(20));
+            nilp.gravity = Gravity.CENTER;
+            noneIcon.setLayoutParams(nilp);
+            none.addView(noneIcon);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setShape(GradientDrawable.OVAL);
+            bg.setColor(Theme.CARD);
+            bg.setStroke(dp(1), Theme.BORDER);
+            none.setBackground(bg);
+            none.setLayoutParams(new FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp)));
+            stack.addView(none);
+            return stack;
+        }
+        for (int i = 0; i < shown; i++) {
+            int slot = members.get(i);
+            AvatarView avatar = new AvatarView(act);
+            avatar.setAgent(store.avatarBitmap(slot), store.name(slot), slot,
+                store.color(slot), isRecent(slot));
+            FrameLayout.LayoutParams lp =
+                new FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp));
+            lp.leftMargin = dp(i * step);
+            avatar.setLayoutParams(lp);
+            stack.addView(avatar);
+        }
+        return stack;
+    }
+
+    // ---------- Refresh ----------
+
+    public void refreshAll() {
+        if (team.teamById(teamId) == null) {
+            JSONObject first = team.firstTeam();
+            if (first != null) teamId = first.optString("id", teamId);
+        }
+        loadDraftIfNeeded();
+        if (titleView != null) titleView.setText(team.teamName(teamId));
+        if (headerAvatars != null) {
+            headerAvatars.removeAllViews();
+            FrameLayout stack = stackedAvatars(40, 15);
+            headerAvatars.setLayoutParams(new LinearLayout.LayoutParams(
+                stack.getLayoutParams().width, dp(40)));
+            headerAvatars.addView(stack);
+        }
+        if (composer != null) {
+            composer.setHint("Message " + team.teamName(teamId) + "…");
+        }
+        refreshSubtitle();
+        refreshTasksBar();
+        refreshSearchBanner();
+        refreshModeChip();
+        refreshMentionChips();
+        refreshTimeline();
+        refreshTasks();
+        refreshStatus();
+        refreshSendState();
+    }
+
+    private JSONObject jobForThisTeam() {
+        JSONObject job = team.pendingJob();
+        if (job != null && teamId.equals(job.optString("teamId", teamId))) return job;
+        return null;
+    }
+
+    private void refreshSubtitle() {
+        if (subView == null) return;
+        JSONObject job = jobForThisTeam();
+        if (job != null) {
+            int waiting = job.optInt("waitingSlot", 0);
+            if (waiting >= 1) {
+                subView.setText(store.name(waiting) + " is thinking…");
+                subView.setTextColor(Theme.ACCENT_LIGHT);
+                return;
+            }
+        }
+        subView.setTextColor(Theme.MUTED);
+        List<Integer> members = namedMembers();
+        if (members.isEmpty()) {
+            subView.setText("no members yet — tap to add agents");
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < members.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(store.name(members.get(i)));
+        }
+        sb.append("  •  ").append(members.size())
+            .append(members.size() == 1 ? " member" : " members");
+        subView.setText(sb.toString());
+    }
+
+    private int openTaskCount() {
+        int n = 0;
+        JSONArray tasks = team.tasks(teamId);
+        for (int i = 0; i < tasks.length(); i++) {
+            JSONObject t = tasks.optJSONObject(i);
+            if (t != null && !"done".equals(t.optString("status", "todo"))) n++;
+        }
+        return n;
+    }
+
+    private void refreshTasksBar() {
+        if (tasksBar == null) return;
+        int open = openTaskCount();
+        if (open > 0) {
+            tasksBar.setText(open + " open task" + (open == 1 ? "" : "s")
+                + "  —  tap to view");
+            tasksBar.setVisibility(View.VISIBLE);
+        } else {
+            tasksBar.setVisibility(View.GONE);
+        }
+    }
+
+    private String modeLabel() {
+        if ("relay".equals(mode)) return "Relay";
+        if ("mention".equals(mode)) return "@Mention";
+        return "Ask team";
+    }
+
+    private void refreshModeChip() {
+        if (modeChip != null) modeChip.setText(modeLabel());
+        if (mentionScrollWrap != null) {
+            mentionScrollWrap.setVisibility(
+                "mention".equals(mode) ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void showModeSheet() {
+        String[][] options = {
+            {"ask", "Ask team", "Every member replies, one by one."},
+            {"relay", "Relay", "Members reply in order, each building on "
+                + "the previous replies."},
+            {"mention", "@Mention", "Only the member you pick replies. "
+                + "Tip: type @ in the message too."},
+        };
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(12), dp(8), dp(12), dp(12));
+        AlertDialog[] holder = new AlertDialog[1];
+        for (String[] opt : options) {
+            final String key = opt[0];
+            LinearLayout row = new LinearLayout(act);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(14), dp(12), dp(14), dp(12));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(14));
+            bg.setColor(key.equals(mode) ? Theme.CARD_TOP : Theme.CARD);
+            bg.setStroke(dp(key.equals(mode) ? 2 : 1),
+                key.equals(mode) ? Theme.ACCENT : Theme.BORDER);
+            row.setBackground(MainActivity.ripple(bg));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(0, dp(4), 0, dp(4));
+            row.setLayoutParams(lp);
+            LinearLayout texts = new LinearLayout(act);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            texts.addView(text(opt[1], 15, true, Color.WHITE));
+            texts.addView(text(opt[2], 12, false, Theme.MUTED));
+            row.addView(texts);
+            if (key.equals(mode)) {
+                row.addView(Icons.view(act, R.drawable.ic_check, Theme.ACCENT_LIGHT, 20));
+            }
+            row.setOnClickListener(v -> {
+                mode = key;
+                refreshModeChip();
+                refreshMentionChips();
+                if (holder[0] != null) holder[0].dismiss();
+            });
+            col.addView(row);
+        }
+        holder[0] = new AlertDialog.Builder(act)
+            .setTitle("How should the team reply?")
+            .setView(col)
+            .setNegativeButton("Cancel", null)
+            .create();
+        holder[0].show();
+    }
+
+    private void refreshMentionChips() {
+        if (mentionRow == null) return;
+        mentionRow.removeAllViews();
+        for (int s : namedMembers()) {
+            final int slot = s;
+            boolean on = mentionTarget == slot;
+            LinearLayout chip = new LinearLayout(act);
+            chip.setOrientation(LinearLayout.HORIZONTAL);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setPadding(dp(5), dp(4), dp(12), dp(4));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(20));
+            bg.setColor(on ? Theme.CARD_TOP : Theme.CARD);
+            bg.setStroke(dp(on ? 2 : 1), on ? Theme.ACCENT : Theme.BORDER);
+            chip.setBackground(MainActivity.ripple(bg));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            chip.setLayoutParams(lp);
+            AvatarView avatar = new AvatarView(act);
+            avatar.setAgent(store.avatarBitmap(slot), store.name(slot), slot,
+                store.color(slot), isRecent(slot));
+            avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(30), dp(30)));
+            chip.addView(avatar);
+            TextView name = text("@" + store.name(slot), 13, on,
+                on ? Color.WHITE : Theme.MUTED);
+            name.setMaxLines(1);
+            name.setPadding(dp(7), 0, 0, 0);
+            chip.addView(name);
+            chip.setOnClickListener(v -> {
+                mentionTarget = slot;
+                refreshMentionChips();
+            });
+            chip.setOnLongClickListener(v -> {
+                host.editAgentProfile(slot);
+                return true;
+            });
+            mentionRow.addView(chip);
+        }
+        if (namedMembers().isEmpty()) {
+            TextView none = text("No members in this team yet — tap the "
+                + "header to add agents.", 13, false, Theme.MUTED);
+            none.setPadding(dp(4), dp(6), dp(4), dp(6));
+            mentionRow.addView(none);
+        }
+    }
+
+    private void refreshAutocomplete() {
+        if (autoRow == null || composer == null) return;
+        autoRow.removeAllViews();
+        String textNow = composer.getText().toString();
+        int cursor = Math.min(composer.getSelectionStart(), textNow.length());
+        if (cursor < 0) cursor = textNow.length();
+        Matcher m = MENTION_TAIL.matcher(textNow.substring(0, cursor));
+        if (!m.find()) {
+            autoRow.setVisibility(View.GONE);
+            return;
+        }
+        String partial = m.group(1).toLowerCase(Locale.ROOT);
+        int shown = 0;
+        for (int s : namedMembers()) {
+            final int slot = s;
+            String name = store.name(slot);
+            if (!partial.isEmpty()
+                    && !name.toLowerCase(Locale.ROOT).startsWith(partial)) continue;
+            LinearLayout chip = new LinearLayout(act);
+            chip.setOrientation(LinearLayout.HORIZONTAL);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setPadding(dp(5), dp(4), dp(12), dp(4));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(20));
+            bg.setColor(Theme.CARD_TOP);
+            bg.setStroke(dp(1), Theme.ACCENT);
+            chip.setBackground(MainActivity.ripple(bg));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(dp(3), dp(2), dp(3), dp(6));
+            chip.setLayoutParams(lp);
+            AvatarView avatar = new AvatarView(act);
+            avatar.setAgent(store.avatarBitmap(slot), name, slot,
+                store.color(slot), isRecent(slot));
+            avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(28), dp(28)));
+            chip.addView(avatar);
+            TextView label = text("@" + name, 13, true, Color.WHITE);
+            label.setPadding(dp(7), 0, 0, 0);
+            chip.addView(label);
+            chip.setOnClickListener(v -> {
+                String cur = composer.getText().toString();
+                int curPos = Math.min(composer.getSelectionStart(), cur.length());
+                Matcher mm = MENTION_TAIL.matcher(cur.substring(0, curPos));
+                if (mm.find()) {
+                    String replaced = cur.substring(0, mm.start())
+                        + (mm.start() > 0 ? " " : "") + "@" + name + " "
+                        + cur.substring(curPos);
+                    composer.setText(replaced);
+                    int pos = mm.start() + (mm.start() > 0 ? 1 : 0)
+                        + name.length() + 2;
+                    composer.setSelection(Math.min(pos, replaced.length()));
+                }
+                mentionTarget = slot;
+                mode = "mention";
+                refreshModeChip();
+                refreshMentionChips();
+                composer.requestFocus();
+            });
+            autoRow.addView(chip);
+            shown++;
+        }
+        autoRow.setVisibility(shown > 0 ? View.VISIBLE : View.GONE);
+    }
+
+    // ---------- Timeline (chat bubbles) ----------
+
+    private void refreshTimeline() {
+        if (timelineBox == null) return;
+        timelineBox.removeAllViews();
+        JSONArray timeline = team.timeline(teamId);
+        String q = searchQuery.toLowerCase(Locale.ROOT);
+        List<Integer> visible = new ArrayList<>();
+        for (int i = 0; i < timeline.length(); i++) {
+            JSONObject e = timeline.optJSONObject(i);
+            if (e == null) continue;
+            if (!q.isEmpty() && !e.optString("text", "")
+                    .toLowerCase(Locale.ROOT).contains(q)) continue;
+            visible.add(i);
+        }
+        if (visible.isEmpty()) {
+            if (q.isEmpty()) timelineBox.addView(emptyState());
+            else timelineBox.addView(centerPill(
+                "No messages match “" + searchQuery + "”"));
+            return;
+        }
+        int prevFrom = Integer.MIN_VALUE;
+        long prevTs = 0;
+        String prevDay = "";
+        for (int idx : visible) {
+            JSONObject e = timeline.optJSONObject(idx);
+            int from = e.optInt("from", -1);
+            long ts = e.optLong("ts", 0);
+            String day = dayLabel(ts);
+            if (!day.equals(prevDay)) {
+                timelineBox.addView(centerPill(day));
+                prevDay = day;
+                prevFrom = Integer.MIN_VALUE;
+            }
+            boolean grouped = from == prevFrom && from != -1
+                && ts - prevTs < 5L * 60 * 1000 && q.isEmpty();
+            timelineBox.addView(messageRow(idx, e, grouped));
+            prevFrom = from;
+            prevTs = ts;
+        }
+        if (jobForThisTeam() != null) timelineBox.addView(typingBubble());
+        scrollToBottom();
+    }
+
+    private String dayLabel(long ts) {
+        if (ts <= 0) return "";
+        if (DateUtils.isToday(ts)) return "Today";
+        Calendar cal = Calendar.getInstance();
+        cal.add(Calendar.DAY_OF_YEAR, -1);
+        Calendar when = Calendar.getInstance();
+        when.setTimeInMillis(ts);
+        if (cal.get(Calendar.YEAR) == when.get(Calendar.YEAR)
+                && cal.get(Calendar.DAY_OF_YEAR) == when.get(Calendar.DAY_OF_YEAR)) {
+            return "Yesterday";
+        }
+        return new SimpleDateFormat("EEE, d MMM yyyy", Locale.getDefault())
+            .format(new Date(ts));
+    }
+
+    private View centerPill(String label) {
+        LinearLayout wrap = new LinearLayout(act);
+        wrap.setOrientation(LinearLayout.HORIZONTAL);
+        wrap.setGravity(Gravity.CENTER);
+        wrap.setPadding(0, dp(10), 0, dp(6));
+        TextView pill = text(label, 11, true, Theme.MUTED);
+        pill.setGravity(Gravity.CENTER);
+        pill.setPadding(dp(12), dp(4), dp(12), dp(4));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(12));
+        bg.setColor(Theme.CARD);
+        bg.setStroke(dp(1), Theme.BORDER);
+        pill.setBackground(bg);
+        wrap.addView(pill);
+        return wrap;
+    }
+
+    private View emptyState() {
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.setPadding(dp(16), dp(36), dp(16), dp(16));
+
+        ImageView logo = new ImageView(act);
+        logo.setImageResource(R.drawable.znode_logo);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        logo.setContentDescription("znode logo");
+        GradientDrawable logoBg = new GradientDrawable();
+        logoBg.setCornerRadius(dp(20));
+        logoBg.setColor(Theme.CARD_TOP);
+        logoBg.setStroke(dp(1), Theme.BORDER);
+        logo.setBackground(logoBg);
+        logo.setPadding(dp(5), dp(5), dp(5), dp(5));
+        logo.setLayoutParams(new LinearLayout.LayoutParams(dp(72), dp(72)));
+        col.addView(logo);
+
+        TextView title = text(team.teamName(teamId), 18, true, Color.WHITE);
+        title.setGravity(Gravity.CENTER);
+        title.setPadding(0, dp(14), 0, 0);
+        col.addView(title);
+
+        List<Integer> members = namedMembers();
+        StringBuilder names = new StringBuilder();
+        for (int i = 0; i < members.size(); i++) {
+            if (i > 0) names.append("  •  ");
+            names.append(store.name(members.get(i)));
+        }
+        TextView sub = text(members.isEmpty()
+                ? "Add agents from the header, then say hello."
+                : names + "\nThey know each other here — first message "
+                    + "introduces the team.",
+            13, false, Theme.MUTED);
+        sub.setGravity(Gravity.CENTER);
+        sub.setPadding(0, dp(4), 0, dp(6));
+        col.addView(sub);
+
+        FrameLayout stack = stackedAvatars(46, 16);
+        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, dp(48));
+        stlp.gravity = Gravity.CENTER_HORIZONTAL;
+        stlp.setMargins(0, dp(6), 0, dp(14));
+        stack.setLayoutParams(stlp);
+        col.addView(stack);
+
+        if (!members.isEmpty()) {
+            String[] starters = {
+                "Introduce yourselves in one line",
+                "Plan something together",
+                "Review my idea: ",
+                "Divide a task between you",
+            };
+            for (String starter : starters) {
+                final String prompt = starter;
+                TextView chip = text(prompt.trim(), 14, true,
+                    Theme.ACCENT_LIGHT);
+                chip.setGravity(Gravity.CENTER);
+                chip.setPadding(dp(16), dp(10), dp(16), dp(10));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setCornerRadius(dp(20));
+                bg.setColor(Theme.CARD);
+                bg.setStroke(dp(1), Theme.ACCENT);
+                chip.setBackground(MainActivity.ripple(bg));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+                lp.gravity = Gravity.CENTER_HORIZONTAL;
+                lp.setMargins(0, dp(4), 0, dp(4));
+                chip.setLayoutParams(lp);
+                chip.setOnClickListener(v -> {
+                    composer.setText(prompt);
+                    composer.setSelection(prompt.length());
+                    if (prompt.endsWith(": ")) {
+                        composer.requestFocus();
+                        refreshSendState();
+                    } else {
+                        startChatJob();
+                    }
+                });
+                col.addView(chip);
+            }
+        }
+        return col;
+    }
+
+    private int bubbleMaxWidth() {
+        int screen = act.getResources().getDisplayMetrics().widthPixels;
+        return (int) (screen * 0.70f);
+    }
+
+    private View messageRow(int index, JSONObject e, boolean grouped) {
+        int from = e.optInt("from", -1);
+        String body = e.optString("text", "");
+        long ts = e.optLong("ts", 0);
+        String reaction = e.optString("reaction", "");
+        if (from == -1) {
+            View pill = centerPill(body);
+            pill.setOnLongClickListener(v -> {
+                messageMenu(index, e);
+                return true;
+            });
+            return pill;
+        }
+        boolean mine = from == 0;
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(mine ? Gravity.END : Gravity.START);
+        row.setPadding(0, grouped ? dp(1) : dp(8), 0, dp(1));
+
+        if (!mine) {
+            if (grouped) {
+                View spacer = new View(act);
+                LinearLayout.LayoutParams slp =
+                    new LinearLayout.LayoutParams(dp(32), dp(1));
+                slp.setMargins(0, 0, dp(7), 0);
+                spacer.setLayoutParams(slp);
+                row.addView(spacer);
+            } else {
+                AvatarView avatar = new AvatarView(act);
+                avatar.setAgent(store.avatarBitmap(from), store.name(from), from,
+                    store.color(from), isRecent(from));
+                LinearLayout.LayoutParams alp =
+                    new LinearLayout.LayoutParams(dp(32), dp(32));
+                alp.setMargins(0, dp(2), dp(7), 0);
+                avatar.setLayoutParams(alp);
+                avatar.setOnClickListener(v -> host.openSlotNormal(from));
+                row.addView(avatar);
+            }
+        }
+
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(mine ? Gravity.END : Gravity.START);
+
+        if (!mine && !grouped) {
+            String role = store.role(from).trim();
+            TextView who = text(store.name(from)
+                + (role.isEmpty() ? "" : "  •  " + role),
+                12, true, Theme.ACCENT_LIGHT);
+            who.setPadding(dp(4), 0, 0, dp(2));
+            col.addView(who);
+        }
+
+        TextView bubble = text(body, 14, false, Color.WHITE);
+        bubble.setMaxWidth(bubbleMaxWidth());
+        bubble.setPadding(dp(13), dp(9), dp(13), dp(9));
+        GradientDrawable bg = new GradientDrawable();
+        // Chat-bubble corners: small corner on the sender side.
+        float r = dp(17);
+        float s = dp(5);
+        bg.setCornerRadii(mine
+            ? new float[]{r, r, s, s, r, r, r, r}
+            : new float[]{s, s, r, r, r, r, r, r});
+        bg.setColor(mine ? Theme.ACCENT : Theme.CARD_TOP);
+        if (!mine) bg.setStroke(dp(1), Theme.BORDER);
+        bubble.setBackground(MainActivity.ripple(bg));
+        bubble.setOnLongClickListener(v -> {
+            messageMenu(index, e);
+            return true;
+        });
+        col.addView(bubble);
+
+        StringBuilder foot = new StringBuilder();
+        if (ts > 0) {
+            foot.append(new SimpleDateFormat("h:mm a", Locale.getDefault())
+                .format(new Date(ts)));
+        }
+        if (mine) {
+            String ticks = tickLabel(ts);
+            if (!ticks.isEmpty()) foot.append("  ").append(ticks);
+        }
+        if (!reaction.isEmpty()) foot.append("  ").append(reaction);
+        if (foot.length() > 0) {
+            TextView footView = text(foot.toString(), 10, false, Theme.MUTED);
+            footView.setPadding(dp(4), dp(2), dp(4), 0);
+            col.addView(footView);
+        }
+        row.addView(col);
+        return row;
+    }
+
+    /** Delivery ticks for my message while a job is running / after replies. */
+    private String tickLabel(long ts) {
+        JSONObject job = jobForThisTeam();
+        if (job != null && ts >= job.optLong("userMsgTs", 0L) - 2000) {
+            JSONArray queue = job.optJSONArray("queue");
+            int total = queue == null ? 0 : queue.length();
+            int done = job.optInt("index", 0);
+            if (done <= 0) return "✓ sent";
+            return "✓✓ " + done + "/" + total + " replied";
+        }
+        // Replies after my message = delivered + answered.
+        JSONArray timeline = team.timeline(teamId);
+        for (int i = 0; i < timeline.length(); i++) {
+            JSONObject e = timeline.optJSONObject(i);
+            if (e != null && e.optInt("from", -1) >= 1
+                    && e.optLong("ts", 0) > ts) return "✓✓";
+        }
+        return "✓";
+    }
+
+    private View typingBubble() {
+        JSONObject job = jobForThisTeam();
+        int waiting = job == null ? 0 : job.optInt("waitingSlot", 0);
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.START);
+        row.setPadding(0, dp(8), 0, dp(2));
+        if (waiting >= 1) {
+            AvatarView avatar = new AvatarView(act);
+            avatar.setAgent(store.avatarBitmap(waiting), store.name(waiting),
+                waiting, store.color(waiting), true);
+            LinearLayout.LayoutParams alp =
+                new LinearLayout.LayoutParams(dp(32), dp(32));
+            alp.setMargins(0, dp(2), dp(7), 0);
+            avatar.setLayoutParams(alp);
+            row.addView(avatar);
+        }
+        TextView dots = text("● ● ●", 13, true, Theme.MUTED);
+        dots.setTag("typingDots");
+        dots.setPadding(dp(14), dp(10), dp(14), dp(10));
+        GradientDrawable bg = new GradientDrawable();
+        float r = dp(17);
+        float s = dp(5);
+        bg.setCornerRadii(new float[]{s, s, r, r, r, r, r, r});
+        bg.setColor(Theme.CARD_TOP);
+        bg.setStroke(dp(1), Theme.BORDER);
+        dots.setBackground(bg);
+        row.addView(dots);
+        return row;
+    }
+
+    private void messageMenu(int index, JSONObject e) {
+        int from = e.optInt("from", -1);
+        String body = e.optString("text", "");
+        boolean failed = from == -1 && body.contains("did not reply");
+        List<String> items = new ArrayList<>();
+        items.add("Copy");
+        if (from >= 1) {
+            items.add(e.optString("reaction", "").isEmpty()
+                ? "👍 React" : "Remove reaction");
+        }
+        if (failed) items.add("Retry last message");
+        items.add("Delete message");
+        new AlertDialog.Builder(act)
+            .setItems(items.toArray(new String[0]), (d, which) -> {
+                String pick = items.get(which);
+                if ("Copy".equals(pick)) {
+                    ClipboardManager cm = (ClipboardManager)
+                        act.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("znode", body));
+                        TopToast.show(act, "Copied", false);
+                    }
+                } else if (pick.startsWith("👍")) {
+                    team.setTimelineField(teamId, index, "reaction", "👍");
+                    refreshTimeline();
+                } else if ("Remove reaction".equals(pick)) {
+                    team.setTimelineField(teamId, index, "reaction", "");
+                    refreshTimeline();
+                } else if ("Retry last message".equals(pick)) {
+                    retryLast();
+                } else if ("Delete message".equals(pick)) {
+                    team.deleteTimelineAt(teamId, index);
+                    refreshTimeline();
+                    host.onTeamDataChanged();
+                }
+            }).show();
+    }
+
+    private void retryLast() {
+        if (team.pendingJob() != null) {
+            TopToast.show(act, "A team job is already running.", false);
+            return;
+        }
+        JSONArray timeline = team.timeline(teamId);
+        String lastUser = "";
+        for (int i = timeline.length() - 1; i >= 0; i--) {
+            JSONObject e = timeline.optJSONObject(i);
+            if (e != null && e.optInt("from", -1) == 0) {
+                lastUser = e.optString("text", "");
+                break;
+            }
+        }
+        if (lastUser.isEmpty()) {
+            TopToast.show(act, "No message to retry", false);
+            return;
+        }
+        List<Integer> queue = new ArrayList<>();
+        if ("mention".equals(mode) && isMember(mentionTarget)) {
+            queue.add(mentionTarget);
+        } else {
+            for (int s : namedMembers()) if (selected[s]) queue.add(s);
+            if (queue.isEmpty()) queue.addAll(namedMembers());
+        }
+        if (queue.isEmpty()) {
+            TopToast.show(act, "No members in this team yet", false);
+            return;
+        }
+        startJob(mode, queue, lastUser, -1L);
+    }
+
+    // ---------- Tasks (sheet) ----------
+
+    private void showTasksSheet() {
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(16), dp(12), dp(16), dp(16));
+        col.addView(text("Dedicate a task to one agent. “Send to owner” "
+            + "delivers it into their linked team session and attaches their reply "
+            + "here.", 13, false, Theme.MUTED));
+        Button add = bigButton("New task", Theme.ACCENT_SOFT);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        alp.setMargins(0, dp(10), 0, dp(6));
+        add.setLayoutParams(alp);
+        add.setOnClickListener(v -> newTaskDialog());
+        col.addView(add);
+        tasksSheetBox = new LinearLayout(act);
+        tasksSheetBox.setOrientation(LinearLayout.VERTICAL);
+        col.addView(tasksSheetBox);
+        ScrollView scroll = new ScrollView(act);
+        scroll.addView(col);
+        refreshTasks();
+        new AlertDialog.Builder(act)
+            .setTitle("Tasks — " + team.teamName(teamId))
+            .setView(scroll)
+            .setPositiveButton("Done", null)
+            .show();
+    }
+
+    private void refreshTasks() {
+        refreshTasksBar();
+        if (tasksSheetBox == null) return;
+        tasksSheetBox.removeAllViews();
+        JSONArray tasks = team.tasks(teamId);
+        if (tasks.length() == 0) {
+            tasksSheetBox.addView(text(
+                "●  No tasks yet. Create one and dedicate it to an agent.",
+                13, false, Theme.MUTED));
+            return;
+        }
+        for (int i = tasks.length() - 1; i >= 0; i--) {
+            JSONObject t = tasks.optJSONObject(i);
+            if (t != null) tasksSheetBox.addView(taskCard(t));
+        }
+    }
+
+    private View taskCard(JSONObject t) {
+        long id = t.optLong("id");
+        int owner = t.optInt("owner", 0);
+        String status = t.optString("status", "todo");
+
+        LinearLayout card = new LinearLayout(act);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(16));
+        bg.setColor(Theme.CARD);
+        bg.setStroke(dp(1), Theme.BORDER);
+        card.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(6), 0, dp(6));
+        card.setLayoutParams(lp);
+
+        LinearLayout head = new LinearLayout(act);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        AvatarView avatar = new AvatarView(act);
+        avatar.setAgent(store.avatarBitmap(owner), store.name(owner), owner,
+            store.color(owner), isRecent(owner));
+        avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(38), dp(38)));
+        head.addView(avatar);
+        LinearLayout titles = new LinearLayout(act);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        titles.setPadding(dp(10), 0, dp(8), 0);
+        titles.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        titles.addView(text(t.optString("title", "Task"), 15, true, Color.WHITE));
+        titles.addView(text("Owner: " + store.name(owner), 12, false, Theme.MUTED));
+        head.addView(titles);
+        TextView pillView = text(statusLabel(status), 11, true,
+            "todo".equals(status) ? Theme.MUTED : Color.WHITE);
+        pillView.setGravity(Gravity.CENTER);
+        pillView.setPadding(dp(10), dp(4), dp(10), dp(4));
+        GradientDrawable pbg = new GradientDrawable();
+        pbg.setCornerRadius(dp(12));
+        pbg.setColor("done".equals(status) ? Theme.ACCENT
+            : "doing".equals(status) ? Theme.CARD_TOP : Theme.INPUT);
+        if (!"done".equals(status)) pbg.setStroke(dp(1),
+            "doing".equals(status) ? Theme.ACCENT : Theme.BORDER);
+        pillView.setBackground(pbg);
+        head.addView(pillView);
+        card.addView(head);
+
+        String details = t.optString("details", "");
+        if (!details.isEmpty()) {
+            TextView d = text(details, 13, false, Theme.MUTED);
+            d.setPadding(0, dp(8), 0, 0);
+            card.addView(d);
+        }
+        String reply = t.optString("reply", "");
+        if (!reply.isEmpty()) {
+            TextView r = text("Reply from " + store.name(owner) + ":\n" + reply,
+                13, false, Color.WHITE);
+            r.setPadding(0, dp(8), 0, 0);
+            card.addView(r);
+        }
+
+        LinearLayout actions = new LinearLayout(act);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setPadding(0, dp(10), 0, 0);
+        Button send = smallButton("Send to owner");
+        send.setOnClickListener(v -> sendTaskToOwner(id));
+        actions.addView(send);
+        Button cycle = smallButton(status.equals("done") ? "Reopen"
+            : status.equals("doing") ? "Mark done" : "Start doing");
+        cycle.setOnClickListener(v -> {
+            String next = status.equals("done") ? "todo"
+                : status.equals("doing") ? "done" : "doing";
+            team.updateTask(teamId, id, "status", next);
+            refreshTasks();
+        });
+        actions.addView(cycle);
+        Button more = smallButton("More");
+        more.setOnClickListener(v -> taskMenu(id, owner));
+        actions.addView(more);
+        card.addView(actions);
+        return card;
+    }
+
+    private String statusLabel(String status) {
+        if ("doing".equals(status)) return "● Doing";
+        if ("done".equals(status)) return "✓ Done";
+        return "○ To do";
+    }
+
+    private void taskMenu(long id, int owner) {
+        String[] items = {"Reassign owner", "Open owner's slot", "Delete task"};
+        new AlertDialog.Builder(act)
+            .setTitle("Task options")
+            .setItems(items, (d, which) -> {
+                if (which == 0) pickOwner(slot -> {
+                    team.updateTask(teamId, id, "owner", slot);
+                    refreshTasks();
+                });
+                else if (which == 1) host.openSlotNormal(owner);
+                else new AlertDialog.Builder(act)
+                    .setTitle("Delete this task?")
+                    .setPositiveButton("Delete", (dd, w) -> {
+                        team.deleteTask(teamId, id);
+                        refreshTasks();
+                    })
+                    .setNegativeButton("Cancel", null).show();
+            }).show();
+    }
+
+    private interface OwnerPick { void picked(int slot); }
+
+    private void pickOwner(OwnerPick callback) {
+        List<Integer> slots = namedMembers();
+        List<String> labels = new ArrayList<>();
+        for (int s : slots) {
+            String role = store.role(s).trim();
+            labels.add(store.name(s) + (role.isEmpty() ? "" : " • " + role));
+        }
+        if (slots.isEmpty()) {
+            TopToast.show(act, "No members in this team yet — tap the "
+                + "header to add agents.", false);
+            return;
+        }
+        new AlertDialog.Builder(act)
+            .setTitle("Dedicate to…")
+            .setItems(labels.toArray(new String[0]),
+                (d, which) -> callback.picked(slots.get(which)))
+            .show();
+    }
+
+    private void newTaskDialog() {
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(8), dp(20), 0);
+        EditText title = new EditText(act);
+        title.setHint("Task title");
+        title.setSingleLine(true);
+        col.addView(title);
+        EditText details = new EditText(act);
+        details.setHint("Details for the owner agent…");
+        details.setMinLines(3);
+        col.addView(details);
+        new AlertDialog.Builder(act)
+            .setTitle("New task")
+            .setView(col)
+            .setPositiveButton("Choose owner", (d, w) -> {
+                String t = title.getText().toString().trim();
+                if (t.isEmpty()) {
+                    TopToast.show(act, "Give the task a title first", false);
+                    return;
+                }
+                pickOwner(owner -> {
+                    team.addTask(teamId, t, details.getText().toString().trim(),
+                        owner);
+                    refreshTasks();
+                    TopToast.show(act, "Task dedicated to " + store.name(owner), false);
+                });
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    // ---------- Job orchestration (unchanged engine) ----------
+
+    private void startChatJob() {
+        if (team.pendingJob() != null) {
+            TopToast.show(act, "A team job is already running — cancel "
+                + "it first.", false);
+            return;
+        }
+        String userText = composer.getText().toString().trim();
+        if (userText.isEmpty()) return;
+        // Typed @name wins: mention that member only.
+        String jobMode = mode;
+        List<Integer> queue = new ArrayList<>();
+        Integer mentioned = mentionedSlot(userText);
+        if (mentioned != null) {
+            jobMode = "mention";
+            mentionTarget = mentioned;
+            queue.add(mentioned);
+        } else if ("mention".equals(mode)) {
+            if (isMember(mentionTarget)) queue.add(mentionTarget);
+        } else {
+            // Ask/Relay: all members (selection kept for retry paths).
+            for (int s : namedMembers()) queue.add(s);
+        }
+        if (queue.isEmpty()) {
+            TopToast.show(act, namedMembers().isEmpty()
+                    ? "No members in this team yet — tap the header to add agents."
+                    : "Pick a member to mention first.", true);
+            return;
+        }
+        composer.setText("");
+        clearDraft();
+        refreshSendState();
+        team.addTimeline(teamId, 0, userText);
+        startJob(jobMode, queue, userText, -1L);
+    }
+
+    private Integer mentionedSlot(String textNow) {
+        // v27 audit: match longest known member name after @ with a
+        // word boundary before it (mail@javri must not hijack Ask;
+        // names with spaces/hyphens/Bangla must work).
+        String lower = textNow.toLowerCase(java.util.Locale.ROOT);
+        Integer best = null;
+        int bestLen = -1;
+        for (int s : namedMembers()) {
+            String name = store.name(s);
+            if (name == null || name.isEmpty()) continue;
+            String needle = "@" + name.toLowerCase(java.util.Locale.ROOT);
+            int at = lower.indexOf(needle);
+            while (at >= 0) {
+                boolean boundary = at == 0
+                    || Character.isWhitespace(lower.charAt(at - 1));
+                int end = at + needle.length();
+                boolean endOk = end >= lower.length()
+                    || !Character.isLetterOrDigit(lower.charAt(end));
+                if (boundary && endOk && name.length() > bestLen) {
+                    best = s;
+                    bestLen = name.length();
+                    break;
+                }
+                at = lower.indexOf(needle, at + 1);
+            }
+        }
+        return best;
+    }
+
+    private void sendTaskToOwner(long taskId) {
+        if (team.pendingJob() != null) {
+            TopToast.show(act, "A team job is already running — cancel "
+                + "it first.", false);
+            return;
+        }
+        JSONObject t = team.taskById(teamId, taskId);
+        if (t == null) return;
+        int owner = t.optInt("owner", 0);
+        if (!isMember(owner)) {
+            TopToast.show(act, "Task owner is no longer a connected "
+                + "member of this team.", true);
+            return;
+        }
+        String text = "📌 Task dedicated to you by Shafayat: "
+            + t.optString("title")
+            + (t.optString("details").isEmpty() ? "" : "\n" + t.optString("details"))
+            + "\nPlease do this task (or report your plan/progress) and reply "
+            + "here with the result. Your reply will be attached to the task "
+            + "in znode.";
+        team.updateTask(teamId, taskId, "status", "doing");
+        team.addTimeline(teamId, -1, "Task sent to " + store.name(owner)
+            + ": " + t.optString("title"));
+        List<Integer> queue = new ArrayList<>();
+        queue.add(owner);
+        startJob("mention", queue, text, taskId);
+    }
+
+    private void startJob(String jobMode, List<Integer> queue, String userText,
+                          long taskId) {
+        try {
+            JSONObject job = new JSONObject();
+            job.put("teamId", teamId);
+            job.put("mode", jobMode);
+            JSONArray q = new JSONArray();
+            for (int s : queue) q.put(s);
+            job.put("queue", q);
+            job.put("index", 0);
+            job.put("userText", userText);
+            job.put("userMsgTs", System.currentTimeMillis());
+            job.put("relayContext", "");
+            job.put("taskId", taskId);
+            job.put("waitingSlot", 0);
+            job.put("jobId", java.util.UUID.randomUUID().toString());
+            job.put("startedAt", System.currentTimeMillis());
+            job.put("introSlot", 0);
+            team.setPendingJob(job);
+        } catch (Exception ignored) { }
+        refreshAll();
+        advanceJob();
+    }
+
+    /** Send to next member in queue, or finish. */
+    private void advanceJob() {
+        JSONObject job = team.pendingJob();
+        if (job == null) { refreshStatus(); return; }
+        JSONArray queue = job.optJSONArray("queue");
+        int index = job.optInt("index", 0);
+        String jobTeam = job.optString("teamId", teamId);
+        if (queue == null || index >= queue.length()) {
+            team.setPendingJob(null);
+            // No "round finished" system spam in a normal chat; the
+            // replies + ticks already show completion.
+            refreshAll();
+            host.onTeamDataChanged();
+            return;
+        }
+        int slot = queue.optInt(index, 1);
+        // v27 audit: revalidate recipient each turn (member removed /
+        // slot reset / different login since queueing must not receive).
+        if (!team.membersOf(jobTeam).contains(slot)
+                || !store.isNamedAgent(slot)) {
+            team.addTimeline(jobTeam, -1, "⚠️ Skipped slot " + slot
+                + ": no longer a connected member of this team.");
+            jobNext(job, "");
+            return;
+        }
+        // v21: deliver ONLY into the dedicated linked session.
+        // v25: no link yet = lazy auto-setup in the slot (probe
+        // create flow proven v24), never the open 1-1 chat.
+        JSONObject link = TeamLinkStore.get(act, jobTeam, slot,
+            team.teamName(jobTeam));
+        boolean autoSetup = link == null;
+        if (autoSetup) {
+            Diagnostics.log("team job slot" + slot
+                + " auto-setup session team=" + team.teamName(jobTeam));
+            team.addTimeline(jobTeam, -1, "⚙️ Setting up "
+                + store.name(slot) + "'s \"" + team.teamName(jobTeam)
+                + "\" session…");
+        }
+        boolean introIncluded = link == null
+            || !link.optBoolean("charterSent", false)
+            || !store.teamIntroSent(jobTeam, slot);
+        String message = buildMessage(job, slot);
+        try {
+            job.put("introSlot", introIncluded ? slot : 0);
+            team.setPendingJob(job);
+        } catch (Exception ignored) { }
+        team.resultFile(slot).delete();
+        team.cancelFile(slot).delete();
+        try {
+            JSONObject meta = new JSONObject();
+            meta.put("teamId", jobTeam);
+            meta.put("teamName", team.teamName(jobTeam));
+            meta.put("url", link == null ? "" : link.optString("url"));
+            meta.put("autoSetup", autoSetup);
+            meta.put("jobId", job.optString("jobId", ""));
+            meta.put("turnIndex", index);
+            TeamStore.writeFile(new java.io.File(teamDirForMeta(),
+                "reqmeta" + slot + ".json"), meta.toString());
+        } catch (Exception ignored) { }
+        boolean ok = TeamStore.writeFile(team.requestFile(slot), message);
+        if (!ok) {
+            team.addTimeline(jobTeam, -1, "⚠️ Could not prepare message for "
+                + store.name(slot) + ".");
+            jobNext(job, "");
+            return;
+        }
+        try {
+            job.put("waitingSlot", slot);
+            job.put("startedAt", System.currentTimeMillis());
+            team.setPendingJob(job);
+        } catch (Exception ignored) { }
+        refreshAll();
+        host.launchSlotForTeam(slot);
+    }
+
+    private java.io.File teamDirForMeta() {
+        java.io.File d = new java.io.File(act.getFilesDir(), "team");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private String buildMessage(JSONObject job, int slot) {
+        String jobTeam = job.optString("teamId", teamId);
+        StringBuilder sb = new StringBuilder();
+        JSONObject link = TeamLinkStore.get(act, jobTeam, slot,
+            team.teamName(jobTeam));
+        boolean charterNeeded = link == null
+            ? !store.teamIntroSent(jobTeam, slot)
+            : !link.optBoolean("charterSent", false)
+                || !store.teamIntroSent(jobTeam, slot);
+        if (charterNeeded) {
+            sb.append("[Team \"").append(team.teamName(jobTeam))
+                .append("\" via znode] You are ")
+                .append(store.name(slot));
+            String role = store.role(slot).trim();
+            if (!role.isEmpty()) sb.append(" (").append(role).append(")");
+            sb.append(". Your teammates: ");
+            boolean first = true;
+            for (int s : team.membersOf(jobTeam)) {
+                if (s == slot || !store.isNamedAgent(s)) continue;
+                if (!first) sb.append(", ");
+                sb.append(store.name(s));
+                String r = store.role(s).trim();
+                if (!r.isEmpty()) sb.append(" (").append(r).append(")");
+                first = false;
+            }
+            sb.append(". Shafayat talks to this team in its own room; "
+                + "messages from teammates are relayed by the app. Reply as "
+                + "yourself, keep it focused and useful.\n\n");
+            // Intro marked sent only after a successful reply
+            // (see onResumeCheck).
+        }
+        String relay = job.optString("relayContext", "");
+        if ("relay".equals(job.optString("mode")) && !relay.isEmpty()) {
+            sb.append("Teammates already replied:\n").append(relay).append("\n");
+        }
+        sb.append("Shafayat says: ").append(job.optString("userText"));
+        if ("relay".equals(job.optString("mode"))) {
+            sb.append("\nBuild on your teammates' replies; don't repeat them.");
+        }
+        return sb.toString();
+    }
+
+    private void jobNext(JSONObject job, String replyForRelay) {
+        try {
+            int index = job.optInt("index", 0);
+            JSONArray queue = job.optJSONArray("queue");
+            int slot = queue == null ? 0 : queue.optInt(index, 0);
+            if ("relay".equals(job.optString("mode")) && replyForRelay != null
+                    && !replyForRelay.isEmpty() && slot >= 1) {
+                String relay = job.optString("relayContext", "");
+                relay += store.name(slot) + ": " + replyForRelay + "\n\n";
+                if (relay.length() > 6000) {
+                    relay = relay.substring(relay.length() - 6000);
+                }
+                job.put("relayContext", relay);
+            }
+            job.put("index", index + 1);
+            job.put("waitingSlot", 0);
+            team.setPendingJob(job);
+        } catch (Exception ignored) { }
+        advanceJob();
+    }
+
+    /** Called when main activity resumes (returning from a slot). */
+    public void onResumeCheck() {
+        JSONObject job = team.pendingJob();
+        if (job == null) {
+            // v27: drop stale results from cancelled rounds.
+            for (int s2 = 1; s2 <= SlotStore.SLOT_COUNT; s2++) {
+                try { team.resultFile(s2).delete(); }
+                catch (Throwable ignored) { }
+            }
+            refreshAll();
+            return;
+        }
+        String jobTeam = job.optString("teamId", teamId);
+        int waiting = job.optInt("waitingSlot", 0);
+        // v27 audit P1: repair orphaned/malformed pendingJob instead
+        // of permanently disabling team sending.
+        JSONArray q = job.optJSONArray("queue");
+        int idx = job.optInt("index", 0);
+        if (team.teamById(jobTeam) == null || q == null
+                || q.length() == 0 || idx < 0 || idx > q.length()) {
+            Diagnostics.log("team pendingJob invalid; cleared team="
+                + jobTeam);
+            team.setPendingJob(null);
+            refreshAll();
+            host.onTeamDataChanged();
+            return;
+        }
+        if (waiting < 1) {
+            if (idx < q.length()) { advanceJob(); }
+            else { team.setPendingJob(null); refreshAll(); }
+            return;
+        }
+        String resultText = TeamStore.readFile(team.resultFile(waiting));
+        if (resultText == null) {
+            long started = job.optLong("startedAt", 0L);
+            if (started > 0
+                    && System.currentTimeMillis() - started > 7L * 60 * 1000) {
+                team.addTimeline(jobTeam, -1, "⚠️ " + store.name(waiting)
+                    + " did not reply: slot closed or was stopped by "
+                    + "Android. Open the slot to check manually.");
+                refreshAll();
+                jobNext(job, "");
+                return;
+            }
+            refreshAll();
+            return;
+        }
+        // v27: parse BEFORE deleting; verify jobId (late reply from
+        // a cancelled round must not answer the next question).
+        String status = "failed";
+        String reply = "";
+        String reason = "";
+        try {
+            JSONObject res = new JSONObject(resultText);
+            String resJob = res.optString("jobId", "");
+            String curJob = job.optString("jobId", "");
+            if (!resJob.isEmpty() && !curJob.isEmpty()
+                    && !resJob.equals(curJob)) {
+                Diagnostics.log("team stale result ignored slot"
+                    + waiting);
+                team.resultFile(waiting).delete();
+                refreshAll();
+                return;
+            }
+            status = res.optString("status", "failed");
+            reply = res.optString("reply", "");
+            reason = res.optString("reason", "");
+        } catch (Exception e) {
+            reason = "unreadable reply from slot";
+        }
+        team.resultFile(waiting).delete();
+
+        long taskId = job.optLong("taskId", -1L);
+        if ("done".equals(status) && !reply.trim().isEmpty()) {
+            if (job.optInt("introSlot", 0) == waiting) {
+                store.markTeamIntroSent(jobTeam, waiting);
+                TeamLinkStore.setCharterSent(act, jobTeam, waiting,
+                    team.teamName(jobTeam));
+            }
+            team.addTimeline(jobTeam, waiting, reply.trim());
+            if (taskId > 0) team.updateTask(jobTeam, taskId, "reply", reply.trim());
+            if (!reason.isEmpty()) team.addTimeline(jobTeam, -1, "ℹ️ " + reason);
+        } else {
+            Diagnostics.log("team job slot" + waiting + " failed: " + reason);
+            team.addTimeline(jobTeam, -1, "⚠️ " + store.name(waiting)
+                + " did not reply"
+                + (reason.isEmpty() ? "." : ": " + reason)
+                + " Open their slot from the chat list to read manually.");
+        }
+        refreshAll();
+        host.onTeamDataChanged();
+        jobNext(job, reply);
+    }
+
+    private void cancelJob() {
+        JSONObject job = team.pendingJob();
+        if (job != null) {
+            int waiting = job.optInt("waitingSlot", 0);
+            if (waiting >= 1) {
+                TeamStore.writeFile(team.cancelFile(waiting), "cancel");
+                try { team.requestFile(waiting).delete(); }
+                catch (Throwable ignored) { }
+                try { team.resultFile(waiting).delete(); }
+                catch (Throwable ignored) { }
+            }
+            String jobTeam = job.optString("teamId", teamId);
+            team.setPendingJob(null);
+            team.addTimeline(jobTeam, -1, "Team job cancelled by Shafayat.");
+        }
+        refreshAll();
+        host.onTeamDataChanged();
+    }
+
+    private void refreshStatus() {
+        refreshSubtitle();
+        if (typingBar == null) return;
+        JSONObject job = jobForThisTeam();
+        if (job == null) {
+            typingBar.setVisibility(View.GONE);
+            stopTypingAnimation();
+            refreshSendState();
+            return;
+        }
+        int waiting = job.optInt("waitingSlot", 0);
+        JSONArray queue = job.optJSONArray("queue");
+        int index = job.optInt("index", 0);
+        int total = queue == null ? 0 : queue.length();
+        typingBar.setVisibility(View.VISIBLE);
+        typingText.setText(waiting >= 1
+            ? store.name(waiting) + " is thinking…  (" + (index + 1) + "/"
+                + total + ")"
+            : "Team is thinking…");
+        startTypingAnimation();
+        refreshSendState();
+    }
+
+    private final Runnable typingTick = new Runnable() {
+        @Override public void run() {
+            if (!typingAnimating) return;
+            typingDots = typingDots % 3 + 1;
+            if (timelineBox != null) {
+                View dots = timelineBox.findViewWithTag("typingDots");
+                if (dots instanceof TextView) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < 3; i++) {
+                        if (i > 0) sb.append(' ');
+                        sb.append(i < typingDots ? "●" : "○");
+                    }
+                    ((TextView) dots).setText(sb.toString());
+                }
+            }
+            handler.postDelayed(this, 450);
+        }
+    };
+
+    private void startTypingAnimation() {
+        if (typingAnimating) return;
+        typingAnimating = true;
+        handler.postDelayed(typingTick, 450);
+    }
+
+    public void onHostPause() { stopTypingAnimation(); }
+
+    private void stopTypingAnimation() {
+        typingAnimating = false;
+        handler.removeCallbacks(typingTick);
+    }
+
+    // ---------- Small UI helpers ----------
+
+    private TextView text(String s, int size, boolean bold, int color) {
+        TextView t = new TextView(act);
+        t.setText(s);
+        t.setTextSize(size);
+        t.setTextColor(color);
+        t.setTypeface(bold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        t.setLineSpacing(0, 1.25f);
+        return t;
+    }
+
+    private Button bigButton(String label, int color) {
+        Button b = new Button(act);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(15);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(14));
+        bg.setColor(color);
+        b.setBackground(bg);
+        b.setPadding(dp(18), dp(10), dp(18), dp(10));
+        return b;
+    }
+
+    private Button smallButton(String label) {
+        Button b = new Button(act);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(13);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(11));
+        bg.setColor(Theme.INPUT);
+        b.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(3), 0, dp(3), 0);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private int dp(int v) {
+        return (int) (v * act.getResources().getDisplayMetrics().density + 0.5f);
+    }
+}
