@@ -217,22 +217,50 @@ public class MainActivity extends Activity implements TeamPage.Host {
         filp.gravity = Gravity.CENTER;
         fabIcon.setLayoutParams(filp);
         fab.addView(fabIcon);
-        fab.setContentDescription("Add agent or create team");
+        fab.setContentDescription("Add agent or make team");
         GradientDrawable fabBg = new GradientDrawable();
         fabBg.setShape(GradientDrawable.OVAL);
         fabBg.setColor(Theme.ACCENT_SOFT);
         fab.setBackground(ripple(fabBg));
         fab.setElevation(dp(6));
-        fab.setOnClickListener(v -> {
-            String[] items = {"Add agent", "Create team"};
-            new AlertDialog.Builder(this)
-                .setTitle("znode")
-                .setItems(items, (d, which) -> {
-                    if (which == 0) addAgent();
-                    else createTeamDialog();
-                }).show();
-        });
+        fab.setOnClickListener(v -> showNewSheet());
         return fab;
+    }
+
+    // v32: FAB "+" opens a rounded bottom sheet with icon tiles
+    // (was a plain AlertDialog list titled "znode").
+    private void showNewSheet() {
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        items.add(new Ui.MenuItem(R.drawable.ic_user_plus, "Add agent",
+            "Connect another Muse account in its own slot",
+            () -> addAgent()));
+        items.add(new Ui.MenuItem(R.drawable.ic_users, "Make team",
+            "Group agents so they can work together",
+            false, stackedTeamLeading(), () -> createTeamDialog()));
+        Ui.menuSheet(this, "New", null, items);
+    }
+
+    /** Two overlapping agent avatars (real pics when set up),
+     *  falling back to the Lucide users icon tile. */
+    private View stackedTeamLeading() {
+        java.util.List<Integer> named = namedSlots();
+        if (named.size() < 2) return null; // icon tile fallback
+        FrameLayout stack = new FrameLayout(this);
+        stack.setLayoutParams(new LinearLayout.LayoutParams(dp(52), dp(48)));
+        for (int i = 0; i < 2; i++) {
+            int slot = named.get(i);
+            AvatarView av = new AvatarView(this);
+            av.setAgent(store.avatarBitmap(slot), store.name(slot), slot,
+                store.color(slot), false);
+            FrameLayout.LayoutParams lp =
+                new FrameLayout.LayoutParams(dp(34), dp(34));
+            lp.gravity = Gravity.CENTER_VERTICAL
+                | (i == 0 ? Gravity.START : Gravity.END);
+            av.setLayoutParams(lp);
+            av.setElevation(dp(i == 0 ? 2 : 1));
+            stack.addView(av);
+        }
+        return stack;
     }
 
     // ---------- Discord-style left rail ----------
@@ -1093,15 +1121,31 @@ public class MainActivity extends Activity implements TeamPage.Host {
             downloadsList.removeAllViews();
             java.util.List<Downloads.Entry> entries = Downloads.list(this);
             if (entries.isEmpty()) {
+                LinearLayout emptyCol = new LinearLayout(this);
+                emptyCol.setOrientation(LinearLayout.VERTICAL);
+                emptyCol.setGravity(Gravity.CENTER_HORIZONTAL);
+                emptyCol.setPadding(dp(24), dp(40), dp(24), dp(24));
+                emptyCol.addView(Ui.iconTile(this,
+                    R.drawable.ic_download_bold, false));
+                TextView emptyTitle = new TextView(this);
+                emptyTitle.setText("No downloads yet");
+                emptyTitle.setTextColor(Color.WHITE);
+                emptyTitle.setTextSize(16);
+                emptyTitle.setTypeface(Typeface.DEFAULT_BOLD);
+                emptyTitle.setGravity(Gravity.CENTER);
+                emptyTitle.setPadding(0, dp(14), 0, 0);
+                emptyCol.addView(emptyTitle);
                 TextView empty = new TextView(this);
-                empty.setText("No downloads yet.\n\nOpen an agent and tap a "
-                    + "file they sent — for example a znode APK version — "
-                    + "and it will download here.");
+                empty.setText("Open an agent and tap a file they sent — "
+                    + "for example a znode APK version — and it will "
+                    + "download here.");
                 empty.setTextColor(MUTED);
                 empty.setTextSize(14);
                 empty.setLineSpacing(0, 1.35f);
-                empty.setPadding(dp(16), dp(18), dp(16), dp(18));
-                downloadsList.addView(empty);
+                empty.setGravity(Gravity.CENTER);
+                empty.setPadding(0, dp(6), 0, 0);
+                emptyCol.addView(empty);
+                downloadsList.addView(emptyCol);
                 return;
             }
             for (Downloads.Entry e : entries) {
@@ -1260,7 +1304,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         }
         if (e.isApk() && android.os.Build.VERSION.SDK_INT >= 26
                 && !getPackageManager().canRequestPackageInstalls()) {
-            new AlertDialog.Builder(this)
+            Ui.builder(this)
                 .setTitle("Allow installs from znode?")
                 .setMessage("Android needs your permission before znode "
                     + "can open an APK installer. Allow it on the next "
@@ -1305,37 +1349,35 @@ public class MainActivity extends Activity implements TeamPage.Host {
     }
 
     private void downloadMenu(Downloads.Entry e) {
-        boolean canRetry = "failed".equals(e.status)
-            || "cancelled".equals(e.status);
-        String[] items = canRetry
-            ? new String[]{"Retry", "Open", "Share", "Copy name", "Delete"}
-            : new String[]{"Open", "Share", "Copy name", "Delete"};
-        new AlertDialog.Builder(this)
-            .setTitle(e.name)
-            .setItems(items, (d, which) -> {
-                if (canRetry) {
-                    if (which == 0) { retryDownload(e); return; }
-                    which--;
-                }
-                switch (which) {
-                    case 0:
-                        if ("done".equals(e.status)) openDownload(e);
-                        else TopToast.show(this, "Download is " + e.status, false);
-                        break;
-                    case 1: shareDownload(e); break;
-                    case 2:
-                        try {
-                            android.content.ClipboardManager cm =
-                                (android.content.ClipboardManager)
-                                    getSystemService(CLIPBOARD_SERVICE);
-                            cm.setPrimaryClip(android.content.ClipData
-                                .newPlainText("file name", e.name));
-                            TopToast.show(this, "Name copied", false);
-                        } catch (Throwable ignored) { }
-                        break;
-                    case 3: deleteDownload(e); break;
-                }
-            }).show();
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        if ("failed".equals(e.status) || "cancelled".equals(e.status)) {
+            items.add(new Ui.MenuItem(R.drawable.ic_rotate_cw, "Retry",
+                "Try this download again", () -> retryDownload(e)));
+        }
+        items.add(new Ui.MenuItem(R.drawable.ic_external_link, "Open",
+            "done".equals(e.status) ? "Open the downloaded file"
+                : "Download is " + e.status,
+            () -> {
+                if ("done".equals(e.status)) openDownload(e);
+                else TopToast.show(this, "Download is " + e.status, false);
+            }));
+        items.add(new Ui.MenuItem(R.drawable.ic_share_2, "Share",
+            "Send this file to another app", () -> shareDownload(e)));
+        items.add(new Ui.MenuItem(R.drawable.ic_copy, "Copy name",
+            e.name, () -> {
+                try {
+                    android.content.ClipboardManager cm =
+                        (android.content.ClipboardManager)
+                            getSystemService(CLIPBOARD_SERVICE);
+                    cm.setPrimaryClip(android.content.ClipData
+                        .newPlainText("file name", e.name));
+                    TopToast.show(this, "Name copied", false);
+                } catch (Throwable ignored) { }
+            }));
+        items.add(new Ui.MenuItem(R.drawable.ic_trash, "Delete",
+            "Remove the file from this phone", true, null,
+            () -> deleteDownload(e)));
+        Ui.menuSheet(this, e.name, null, items);
     }
 
     private void shareDownload(Downloads.Entry e) {
@@ -1356,7 +1398,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
     }
 
     private void deleteDownload(Downloads.Entry e) {
-        new AlertDialog.Builder(this)
+        Ui.builder(this)
             .setTitle("Delete " + e.name + "?")
             .setMessage("The downloaded file is removed from this phone.")
             .setPositiveButton("Delete", (d, w) -> {
@@ -1475,6 +1517,8 @@ public class MainActivity extends Activity implements TeamPage.Host {
         profile.addView(ptexts);
         col.addView(profile);
 
+        // v32: user controls first, manuals tucked into Guides.
+        col.addView(Ui.sectionHeader(this, "You & updates"));
         col.addView(buildOwnerNameRow());
 
         // v29: manual update check against public GitHub releases.
@@ -1487,28 +1531,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         updateDetailView = updateDetailOut[0];
         col.addView(updateRowView);
 
-        col.addView(settingsRow(R.drawable.ic_users, "Agents, names & pics",
-            "Long-press a chat row or rail avatar to open the profile editor: "
-            + "name, role, accent shade and pic. The app fetches the real "
-            + "avatar from the Muse page — including its movement when the "
-            + "video source is reachable; your gallery pic always wins."));
-        col.addView(settingsRow(R.drawable.ic_message_circle, "Teams",
-            "Create as many named teams as you like (blue + button); an agent "
-            + "can be in several teams. Each team has its own chat, task board "
-            + "and roster intro, so members know each other. Ask team, Relay, "
-            + "@Mention, or dedicate tasks to an owner. Long-press a team row "
-            + "to rename, change members or delete. Stored only on this phone."));
-        col.addView(settingsRow(R.drawable.ic_layers, "How slots work",
-            "Each slot is a separate Muse login kept apart by Android itself "
-            + "(own process + own browser storage), so agents stay signed into "
-            + "different accounts at the same time."));
-        col.addView(settingsRow(R.drawable.ic_mail, "Login tip",
-            "Use email + code to log in. Google sign-in is blocked inside "
-            + "in-app browsers by Google's own policy, so the Google button may fail."));
-        col.addView(settingsRow(R.drawable.ic_rotate_cw, "If a slot feels stuck",
-            "Use ⋮ menu → Reload page. If Muse still misbehaves, ⋮ → Close slot "
-            + "frees its memory without deleting the login, then open it again."));
-
+        col.addView(Ui.sectionHeader(this, "App"));
         col.addView(settingsActionRow(R.drawable.ic_download_bold, "Downloads",
             "Files agents give you download to Downloads/znode. "
             + "Tap an APK there to install it (Android asks first).",
@@ -1517,6 +1540,13 @@ public class MainActivity extends Activity implements TeamPage.Host {
         // v18 usage rings toggle (default on).
         col.addView(buildUsageToggleRow());
 
+        // v32: all manuals live in one Guides folder.
+        col.addView(settingsActionRow(R.drawable.ic_book_open, "Guides",
+            "How slots, logins, teams and profiles work — "
+            + "open only when you need them.",
+            v -> showGuidesSheet()));
+
+        col.addView(Ui.sectionHeader(this, "Advanced"));
         // v18 session probe (diagnostics-first, manual).
         col.addView(settingsActionRow(R.drawable.ic_activity, "Probe: team session",
             "Test whether znode can create, rename, save and reopen a "
@@ -1596,6 +1626,43 @@ public class MainActivity extends Activity implements TeamPage.Host {
         return sv;
     }
 
+
+    // v32: Guides folder — manuals as expandable sub-sections in
+    // their own sheet, out of the main settings list.
+    private void showGuidesSheet() {
+        LinearLayout col = Ui.sheetColumn(this, "Guides",
+            "Tap a topic to expand it.");
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(0, dp(8), 0, 0);
+        list.addView(settingsRow(R.drawable.ic_layers, "How slots work",
+            "Each slot is a separate Muse login kept apart by Android itself "
+            + "(own process + own browser storage), so agents stay signed into "
+            + "different accounts at the same time."));
+        list.addView(settingsRow(R.drawable.ic_mail, "Login tip",
+            "Use email + code to log in. Google sign-in is blocked inside "
+            + "in-app browsers by Google's own policy, so the Google button may fail."));
+        list.addView(settingsRow(R.drawable.ic_users, "Agents, names & pics",
+            "Long-press a chat row or rail avatar to open the profile editor: "
+            + "name, role, accent shade and pic. The app fetches the real "
+            + "avatar from the Muse page — including its movement when the "
+            + "video source is reachable; your gallery pic always wins."));
+        list.addView(settingsRow(R.drawable.ic_message_circle, "Teams",
+            "Make as many named teams as you like (blue + button); an agent "
+            + "can be in several teams. Each team has its own chat, task board "
+            + "and roster intro, so members know each other. Ask team, Relay, "
+            + "@Mention, or dedicate tasks to an owner. Long-press a team row "
+            + "to rename, change members or delete. Stored only on this phone."));
+        list.addView(settingsRow(R.drawable.ic_rotate_cw, "If a slot feels stuck",
+            "Use \u22ee menu \u2192 Reload page. If Muse still misbehaves, \u22ee \u2192 Close slot "
+            + "frees its memory without deleting the login, then open it again."));
+        scroll.addView(list);
+        col.addView(scroll);
+        Ui.showSheet(this, col);
+    }
+
     private View settingsRow(int icon, String title, String detail) {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
@@ -1638,8 +1705,11 @@ public class MainActivity extends Activity implements TeamPage.Host {
         detailView.setPadding(dp(70), 0, dp(16), dp(12));
         detailView.setVisibility(View.GONE);
         wrap.addView(detailView);
-        row.setOnClickListener(v -> detailView.setVisibility(
-            detailView.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+        row.setOnClickListener(v -> {
+            boolean open = detailView.getVisibility() != View.VISIBLE;
+            detailView.setVisibility(open ? View.VISIBLE : View.GONE);
+            chevron.animate().rotation(open ? 90f : 0f).setDuration(160).start();
+        });
         return wrap;
     }
 
@@ -1806,20 +1876,18 @@ public class MainActivity extends Activity implements TeamPage.Host {
     }
 
     @Override public void teamMenu(String teamId) {
-        String name = teamStore.teamName(teamId);
-        String[] items = {"Open team", "Rename team", "Edit members", "Delete team"};
-        new AlertDialog.Builder(this)
-            .setTitle(name)
-            .setItems(items, (d, which) -> {
-                switch (which) {
-                    case 0: openTeam(teamId); break;
-                    case 1: renameTeamDialog(teamId); break;
-                    case 2: editTeamMembersDialog(teamId); break;
-                    case 3:
-                        deleteTeam(teamId);
-                        break;
-                }
-            }).show();
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        items.add(new Ui.MenuItem(R.drawable.ic_message_circle, "Open team",
+            "Go to the team room", () -> openTeam(teamId)));
+        items.add(new Ui.MenuItem(R.drawable.ic_file_text, "Rename team",
+            teamStore.teamName(teamId), () -> renameTeamDialog(teamId)));
+        items.add(new Ui.MenuItem(R.drawable.ic_users, "Edit members",
+            "Choose which agents are in this team",
+            () -> editTeamMembersDialog(teamId)));
+        items.add(new Ui.MenuItem(R.drawable.ic_trash, "Delete team",
+            "Chat history and tasks on this phone are deleted",
+            true, null, () -> deleteTeam(teamId)));
+        Ui.menuSheet(this, teamStore.teamName(teamId), null, items);
     }
 
     // v10 TeamPage.Host: normal-chat header back + info-sheet actions.
@@ -1833,7 +1901,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     @Override public void deleteTeam(String teamId) {
         String name = teamStore.teamName(teamId);
-        new AlertDialog.Builder(this)
+        Ui.builder(this)
             .setTitle("Delete " + name + "?")
             .setMessage("This team's chat history and tasks on this "
                 + "phone are deleted. Agents and their logins are "
@@ -1863,7 +1931,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
     private void createTeamDialog() {
         List<Integer> slots = namedSlots();
         if (slots.isEmpty()) {
-            TopToast.show(this, "Connect an agent first, then create a team", false);
+            TopToast.show(this, "Connect an agent first, then make a team", false);
             return;
         }
         LinearLayout col = new LinearLayout(this);
@@ -1872,6 +1940,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         EditText nameInput = new EditText(this);
         nameInput.setHint("Team name (e.g. Agency Team)");
         nameInput.setSingleLine(true);
+        Ui.styleInput(nameInput);
         col.addView(nameInput);
         TextView label = new TextView(this);
         label.setText("Members");
@@ -1884,15 +1953,15 @@ public class MainActivity extends Activity implements TeamPage.Host {
             CheckBox cb = new CheckBox(this);
             String role = store.role(slot).trim();
             cb.setText(store.name(slot) + (role.isEmpty() ? "" : "  •  " + role));
-            cb.setTextColor(Color.WHITE);
+            Ui.styleCheckBox(cb);
             cb.setChecked(true);
             col.addView(cb);
             boxes.add(cb);
         }
-        AlertDialog dlg = new AlertDialog.Builder(this)
-            .setTitle("Create team")
+        AlertDialog dlg = Ui.builder(this)
+            .setTitle("Make team")
             .setView(col)
-            .setPositiveButton("Create", null)
+            .setPositiveButton("Make", null)
             .setNegativeButton("Cancel", null)
             .create();
         dlg.show();
@@ -1922,11 +1991,12 @@ public class MainActivity extends Activity implements TeamPage.Host {
         input.setText(teamStore.teamName(teamId));
         input.setSelection(input.getText().length());
         input.setSingleLine(true);
+        Ui.styleInput(input);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(20), dp(8), dp(20), 0);
         col.addView(input);
-        new AlertDialog.Builder(this)
+        Ui.builder(this)
             .setTitle("Rename team")
             .setView(col)
             .setPositiveButton("Save", (d, w) -> {
@@ -1953,7 +2023,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             CheckBox cb = new CheckBox(this);
             String role = store.role(slot).trim();
             cb.setText(store.name(slot) + (role.isEmpty() ? "" : "  •  " + role));
-            cb.setTextColor(Color.WHITE);
+            Ui.styleCheckBox(cb);
             cb.setChecked(current.contains(slot));
             col.addView(cb);
             boxes.add(cb);
@@ -1964,7 +2034,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             none.setTextColor(MUTED);
             col.addView(none);
         }
-        new AlertDialog.Builder(this)
+        Ui.builder(this)
             .setTitle("Members of " + teamStore.teamName(teamId))
             .setView(col)
             .setPositiveButton("Save", (d, w) -> {
@@ -2304,17 +2374,32 @@ public class MainActivity extends Activity implements TeamPage.Host {
     }
 
     private void changeColor(int slot) {
-        new AlertDialog.Builder(this)
-            .setTitle("Color for " + store.name(slot))
-            .setItems(SlotStore.PALETTE_NAMES, (d, which) -> {
-                store.setColorIndex(slot, which);
-                buildGrid();
-                teamPage.refreshAll();
-            }).show();
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        for (int i = 0; i < SlotStore.PALETTE_NAMES.length; i++) {
+            final int idx = i;
+            View swatch = new View(this);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setShape(GradientDrawable.OVAL);
+            bg.setColor(SlotStore.PALETTE[i]);
+            bg.setStroke(dp(1), Theme.BORDER);
+            swatch.setBackground(bg);
+            LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(dp(48), dp(48));
+            swatch.setLayoutParams(lp);
+            items.add(new Ui.MenuItem(0, SlotStore.PALETTE_NAMES[i],
+                idx == Math.floorMod(store.colorIndex(slot),
+                    SlotStore.PALETTE.length) ? "Current shade" : null,
+                false, swatch, () -> {
+                    store.setColorIndex(slot, idx);
+                    buildGrid();
+                    teamPage.refreshAll();
+                }));
+        }
+        Ui.menuSheet(this, "Color for " + store.name(slot), null, items);
     }
 
     private void confirmReset(int slot) {
-        new AlertDialog.Builder(this)
+        Ui.builder(this)
             .setTitle("Reset " + store.name(slot) + "?")
             .setMessage("This wipes this slot's Muse login, cookies and site data. "
                 + "Other slots are not touched. You will need to log in again in this slot.")
@@ -2477,7 +2562,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
                     break;
                 default:
                     setUpdateDetail(result.message + " Tap to retry.");
-                    new AlertDialog.Builder(this)
+                    Ui.builder(this)
                         .setTitle("Update check failed")
                         .setMessage(result.message)
                         .setPositiveButton("Retry",
@@ -2505,7 +2590,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         msg.append("\n\nThe APK downloads inside znode (watch the "
             + "bubble), then Android asks before installing. "
             + "Your logins and teams stay.");
-        new AlertDialog.Builder(this)
+        Ui.builder(this)
             .setTitle("Update available")
             .setMessage(msg.toString())
             .setPositiveButton("Download & install",
@@ -2556,7 +2641,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
                         + e.downloaded + " want=" + rel.apkSize);
                     setUpdateDetail("Downloaded file size did not match "
                         + "the release. Not installing — tap to retry.");
-                    new AlertDialog.Builder(this)
+                    Ui.builder(this)
                         .setTitle("Download did not verify")
                         .setMessage("The downloaded APK is "
                             + Downloads.formatSize(e.downloaded)
@@ -2574,7 +2659,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
                     + rel.version + " size=" + e.downloaded);
                 setUpdateDetail("znode v" + rel.version
                     + " downloaded. Tap Install, or find it in Downloads.");
-                new AlertDialog.Builder(this)
+                Ui.builder(this)
                     .setTitle("Update downloaded")
                     .setMessage("znode v" + rel.version
                         + " downloaded. Android will check it and ask "
@@ -2823,16 +2908,18 @@ public class MainActivity extends Activity implements TeamPage.Host {
                 + "rail and log in), then run the probe.", true);
             return;
         }
-        String[] labels = new String[slots.size()];
-        for (int i = 0; i < slots.size(); i++) {
-            labels[i] = store.name(slots.get(i))
-                + "  (slot " + slots.get(i) + ")";
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        for (int s : slots) {
+            final int slot = s;
+            AvatarView av = new AvatarView(this);
+            av.setAgent(store.avatarBitmap(s), store.name(s), s,
+                store.color(s), false);
+            av.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+            items.add(new Ui.MenuItem(0, store.name(s),
+                "Slot " + s, false, av, () -> probeNameDialog(slot)));
         }
-        new AlertDialog.Builder(this)
-            .setTitle("Probe: team session — pick agent")
-            .setItems(labels, (d, which) -> probeNameDialog(slots.get(which)))
-            .setNegativeButton("Cancel", null)
-            .show();
+        Ui.menuSheet(this, "Probe: team session",
+            "Pick the agent to test on.", items);
     }
 
     private void probeNameDialog(int slot) {
@@ -2840,12 +2927,9 @@ public class MainActivity extends Activity implements TeamPage.Host {
         input.setText("znodeTest");
         input.setSingleLine(true);
         input.setSelectAllOnFocus(true);
-        input.setTextColor(Color.WHITE);
         input.setHint("Test session name");
-        input.setHintTextColor(MUTED);
-        int pad = dp(20);
-        input.setPadding(pad, dp(12), pad, dp(4));
-        new AlertDialog.Builder(this)
+        Ui.styleInput(input);
+        Ui.builder(this)
             .setTitle("Probe on " + store.name(slot))
             .setMessage("znode will, inside this slot's Muse page:\n"
                 + "1. Find the new-session control\n"

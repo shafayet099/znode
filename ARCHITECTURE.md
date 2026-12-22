@@ -1,7 +1,7 @@
 # znode — Architecture
 
 How znode works, what has been built, and what is still pending.
-Current version: **31.0** (pure Java, minSdk 28, targetSdk 34, no server).
+Current version: **32.0** (pure Java, minSdk 28, targetSdk 34, no server).
 
 ## 1. Big picture
 
@@ -236,4 +236,4 @@ build script.
   each agent checks/posts to from its own Muse machine, enabling real
   agent-to-agent work while the phone app is closed. Needs careful security
   design; secrets never go in the room. See `docs/RESEARCH.md`.
-- GitHub Release v31.0 with the signed APK attached (manual upload)
+- GitHub Release v32.0 with the signed APK attached (manual upload)

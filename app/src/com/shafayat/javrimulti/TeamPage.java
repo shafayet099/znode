@@ -453,29 +453,34 @@ public class TeamPage {
     // ---------- Header / overflow / sheets ----------
 
     private void overflowMenu() {
-        String[] items = {"Search in this team", "Tasks", "Team info",
-            "Rename team", "Edit members", "Delete team",
-            "Clear chat history"};
-        new AlertDialog.Builder(act)
-            .setTitle(team.teamName(teamId))
-            .setItems(items, (d, which) -> {
-                if (which == 0) searchDialog();
-                else if (which == 1) showTasksSheet();
-                else if (which == 2) showTeamInfo();
-                else if (which == 3) host.renameTeam(teamId);
-                else if (which == 4) host.editTeamMembers(teamId);
-                else if (which == 5) host.deleteTeam(teamId);
-                else new AlertDialog.Builder(act)
-                    .setTitle("Clear " + team.teamName(teamId) + " history?")
-                    .setMessage("This team's messages on this phone are "
-                        + "deleted. Tasks stay.")
-                    .setPositiveButton("Clear", (dd, w) -> {
-                        team.clearTimeline(teamId);
-                        refreshTimeline();
-                        host.onTeamDataChanged();
-                    })
-                    .setNegativeButton("Cancel", null).show();
-            }).show();
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        items.add(new Ui.MenuItem(R.drawable.ic_search, "Search in this team",
+            "Find a message in this room", () -> searchDialog()));
+        items.add(new Ui.MenuItem(R.drawable.ic_list_checks, "Tasks",
+            "Team task board", () -> showTasksSheet()));
+        items.add(new Ui.MenuItem(R.drawable.ic_users, "Team info",
+            "Members and their team sessions", () -> showTeamInfo()));
+        items.add(new Ui.MenuItem(R.drawable.ic_file_text, "Rename team",
+            team.teamName(teamId), () -> host.renameTeam(teamId)));
+        items.add(new Ui.MenuItem(R.drawable.ic_user_plus, "Edit members",
+            "Choose which agents are in this team",
+            () -> host.editTeamMembers(teamId)));
+        items.add(new Ui.MenuItem(R.drawable.ic_trash, "Delete team",
+            "Chat history and tasks on this phone are deleted",
+            true, null, () -> host.deleteTeam(teamId)));
+        items.add(new Ui.MenuItem(R.drawable.ic_x, "Clear chat history",
+            "Messages on this phone are deleted. Tasks stay.",
+            true, null, () -> Ui.builder(act)
+                .setTitle("Clear " + team.teamName(teamId) + " history?")
+                .setMessage("This team's messages on this phone are "
+                    + "deleted. Tasks stay.")
+                .setPositiveButton("Clear", (dd, w) -> {
+                    team.clearTimeline(teamId);
+                    refreshTimeline();
+                    host.onTeamDataChanged();
+                })
+                .setNegativeButton("Cancel", null).show()));
+        Ui.menuSheet(act, team.teamName(teamId), null, items);
     }
 
     private void searchDialog() {
@@ -483,11 +488,12 @@ public class TeamPage {
         input.setHint("Search messages…");
         input.setSingleLine(true);
         input.setText(searchQuery);
+        Ui.styleInput(input);
         LinearLayout col = new LinearLayout(act);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(20), dp(8), dp(20), 0);
         col.addView(input);
-        new AlertDialog.Builder(act)
+        Ui.builder(act)
             .setTitle("Search in " + team.teamName(teamId))
             .setView(col)
             .setPositiveButton("Search", (d, w) -> {
@@ -620,7 +626,7 @@ public class TeamPage {
                 });
                 linkRow.addView(unlink);
                 Button reset = smallButton("Reset session");
-                reset.setOnClickListener(v -> new AlertDialog.Builder(act)
+                reset.setOnClickListener(v -> Ui.builder(act)
                     .setTitle("Reset " + store.name(slot) + "'s team session?")
                     .setMessage("znode forgets the linked session and the "
                         + "charter flag. The session itself stays in "
@@ -637,7 +643,7 @@ public class TeamPage {
                 linkRow.addView(reset);
             } else {
                 Button how = smallButton("Auto-setup / link");
-                how.setOnClickListener(v -> new AlertDialog.Builder(act)
+                how.setOnClickListener(v -> Ui.builder(act)
                     .setTitle("Link " + store.name(slot) + "'s session")
                     .setMessage("Nothing to do: on the first team "
                         + "message znode creates the dedicated session "
@@ -659,7 +665,7 @@ public class TeamPage {
 
         ScrollView scroll = new ScrollView(act);
         scroll.addView(col);
-        AlertDialog dialog = new AlertDialog.Builder(act)
+        AlertDialog dialog = Ui.builder(act)
             .setView(scroll)
             .setPositiveButton("Done", null)
             .setNeutralButton("Edit members",
@@ -726,7 +732,7 @@ public class TeamPage {
         }
         if (composer != null) {
             composer.setHint(team.teamById(teamId) == null
-                ? "Create a team first…"
+                ? "Make a team first…"
                 : "Message " + team.teamName(teamId) + "…");
         }
         refreshSubtitle();
@@ -810,6 +816,7 @@ public class TeamPage {
     }
 
     private void showModeSheet() {
+        // v32: rounded sheet, icon tiles, check on current mode.
         String[][] options = {
             {"ask", "Ask team", "Asks every member, one by one."},
             {"relay", "Relay", "Asks members in order, each shown "
@@ -817,51 +824,41 @@ public class TeamPage {
             {"mention", "@Mention", "Only the member you pick is asked. "
                 + "Tip: type @ in the message too."},
         };
-        LinearLayout col = new LinearLayout(act);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(12), dp(8), dp(12), dp(12));
-        AlertDialog[] holder = new AlertDialog[1];
-        for (String[] opt : options) {
-            final String key = opt[0];
-            LinearLayout row = new LinearLayout(act);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(14), dp(12), dp(14), dp(12));
-            GradientDrawable bg = new GradientDrawable();
-            bg.setCornerRadius(dp(14));
-            bg.setColor(key.equals(mode) ? Theme.CARD_TOP : Theme.CARD);
-            bg.setStroke(dp(key.equals(mode) ? 2 : 1),
-                key.equals(mode) ? Theme.ACCENT : Theme.BORDER);
-            row.setBackground(MainActivity.ripple(bg));
+        int[] icons = {R.drawable.ic_users, R.drawable.ic_rotate_cw,
+            R.drawable.ic_at_sign};
+        LinearLayout col = Ui.sheetColumn(act, "How should the team reply?",
+            null);
+        LinearLayout list = new LinearLayout(act);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(0, dp(14), 0, 0);
+        col.addView(list);
+        final android.app.Dialog[] holder = new android.app.Dialog[1];
+        for (int i = 0; i < options.length; i++) {
+            final String key = options[i][0];
+            boolean current = key.equals(mode);
+            Ui.MenuItem item = new Ui.MenuItem(icons[i], options[i][1],
+                options[i][2] + (current ? "  \u2022  current" : ""),
+                () -> {
+                    mode = key;
+                    refreshModeChip();
+                    refreshMentionChips();
+                });
+            View row = Ui.menuRow(act, item, () -> {
+                if (holder[0] != null) holder[0].dismiss();
+                item.action.run();
+            });
+            if (current) {
+                row.setBackground(Ui.ripple(act,
+                    Ui.rounded(act, Theme.CARD_TOP, 18, Theme.ACCENT)));
+            }
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, dp(4), 0, dp(4));
+            lp.setMargins(0, 0, 0, dp(10));
             row.setLayoutParams(lp);
-            LinearLayout texts = new LinearLayout(act);
-            texts.setOrientation(LinearLayout.VERTICAL);
-            texts.setLayoutParams(new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            texts.addView(text(opt[1], 15, true, Color.WHITE));
-            texts.addView(text(opt[2], 12, false, Theme.MUTED));
-            row.addView(texts);
-            if (key.equals(mode)) {
-                row.addView(Icons.view(act, R.drawable.ic_check, Theme.ACCENT_LIGHT, 20));
-            }
-            row.setOnClickListener(v -> {
-                mode = key;
-                refreshModeChip();
-                refreshMentionChips();
-                if (holder[0] != null) holder[0].dismiss();
-            });
-            col.addView(row);
+            list.addView(row);
         }
-        holder[0] = new AlertDialog.Builder(act)
-            .setTitle("How should the team reply?")
-            .setView(col)
-            .setNegativeButton("Cancel", null)
-            .create();
-        holder[0].show();
+        holder[0] = Ui.showSheet(act, col);
     }
 
     private void refreshMentionChips() {
@@ -1312,38 +1309,35 @@ public class TeamPage {
         int from = e.optInt("from", -1);
         String body = e.optString("text", "");
         boolean failed = from == -1 && body.contains("did not reply");
-        List<String> items = new ArrayList<>();
-        items.add("Copy");
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        items.add(new Ui.MenuItem(R.drawable.ic_copy, "Copy", null, () -> {
+            ClipboardManager cm = (ClipboardManager)
+                act.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("znode", body));
+                TopToast.show(act, "Copied", false);
+            }
+        }));
         if (from >= 1) {
-            items.add(e.optString("reaction", "").isEmpty()
-                ? "👍 React" : "Remove reaction");
+            boolean reacted = !e.optString("reaction", "").isEmpty();
+            items.add(new Ui.MenuItem(R.drawable.ic_message_circle,
+                reacted ? "Remove reaction" : "\uD83D\uDC4D React", null, () -> {
+                    team.setTimelineField(teamId, index, "reaction",
+                        reacted ? "" : "\uD83D\uDC4D");
+                    refreshTimeline();
+                }));
         }
-        if (failed) items.add("Retry last message");
-        items.add("Delete message");
-        new AlertDialog.Builder(act)
-            .setItems(items.toArray(new String[0]), (d, which) -> {
-                String pick = items.get(which);
-                if ("Copy".equals(pick)) {
-                    ClipboardManager cm = (ClipboardManager)
-                        act.getSystemService(Context.CLIPBOARD_SERVICE);
-                    if (cm != null) {
-                        cm.setPrimaryClip(ClipData.newPlainText("znode", body));
-                        TopToast.show(act, "Copied", false);
-                    }
-                } else if (pick.startsWith("👍")) {
-                    team.setTimelineField(teamId, index, "reaction", "👍");
-                    refreshTimeline();
-                } else if ("Remove reaction".equals(pick)) {
-                    team.setTimelineField(teamId, index, "reaction", "");
-                    refreshTimeline();
-                } else if ("Retry last message".equals(pick)) {
-                    retryLast();
-                } else if ("Delete message".equals(pick)) {
-                    team.deleteTimelineAt(teamId, index);
-                    refreshTimeline();
-                    host.onTeamDataChanged();
-                }
-            }).show();
+        if (failed) {
+            items.add(new Ui.MenuItem(R.drawable.ic_rotate_cw,
+                "Retry last message", null, () -> retryLast()));
+        }
+        items.add(new Ui.MenuItem(R.drawable.ic_trash, "Delete message",
+            null, true, null, () -> {
+                team.deleteTimelineAt(teamId, index);
+                refreshTimeline();
+                host.onTeamDataChanged();
+            }));
+        Ui.menuSheet(act, "Message", null, items);
     }
 
     private void retryLast() {
@@ -1401,7 +1395,7 @@ public class TeamPage {
         ScrollView scroll = new ScrollView(act);
         scroll.addView(col);
         refreshTasks();
-        new AlertDialog.Builder(act)
+        Ui.builder(act)
             .setTitle("Tasks — " + team.teamName(teamId))
             .setView(scroll)
             .setPositiveButton("Done", null)
@@ -1521,45 +1515,50 @@ public class TeamPage {
     }
 
     private void taskMenu(long id, int owner) {
-        String[] items = {"Reassign owner", "Open owner's slot", "Delete task"};
-        new AlertDialog.Builder(act)
-            .setTitle("Task options")
-            .setItems(items, (d, which) -> {
-                if (which == 0) pickOwner(slot -> {
-                    team.updateTask(teamId, id, "owner", slot);
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        items.add(new Ui.MenuItem(R.drawable.ic_users, "Reassign owner",
+            "Give this task to another member",
+            () -> pickOwner(slot -> {
+                team.updateTask(teamId, id, "owner", slot);
+                refreshTasks();
+            })));
+        items.add(new Ui.MenuItem(R.drawable.ic_external_link,
+            "Open owner's slot", store.name(owner),
+            () -> host.openSlotNormal(owner)));
+        items.add(new Ui.MenuItem(R.drawable.ic_trash, "Delete task",
+            null, true, null, () -> Ui.builder(act)
+                .setTitle("Delete this task?")
+                .setPositiveButton("Delete", (dd, w) -> {
+                    team.deleteTask(teamId, id);
                     refreshTasks();
-                });
-                else if (which == 1) host.openSlotNormal(owner);
-                else new AlertDialog.Builder(act)
-                    .setTitle("Delete this task?")
-                    .setPositiveButton("Delete", (dd, w) -> {
-                        team.deleteTask(teamId, id);
-                        refreshTasks();
-                    })
-                    .setNegativeButton("Cancel", null).show();
-            }).show();
+                })
+                .setNegativeButton("Cancel", null).show()));
+        Ui.menuSheet(act, "Task options", null, items);
     }
 
     private interface OwnerPick { void picked(int slot); }
 
     private void pickOwner(OwnerPick callback) {
         List<Integer> slots = namedMembers();
-        List<String> labels = new ArrayList<>();
-        for (int s : slots) {
-            String role = store.role(s).trim();
-            labels.add(memberLabel(s)
-                + (role.isEmpty() ? "" : " • " + role));
-        }
         if (slots.isEmpty()) {
             TopToast.show(act, "No members in this team yet — tap the "
                 + "header to add agents.", false);
             return;
         }
-        new AlertDialog.Builder(act)
-            .setTitle("Dedicate to…")
-            .setItems(labels.toArray(new String[0]),
-                (d, which) -> callback.picked(slots.get(which)))
-            .show();
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        for (int s : slots) {
+            final int slot = s;
+            String role = store.role(s).trim();
+            AvatarView av = new AvatarView(act);
+            av.setAgent(store.avatarBitmap(s), store.name(s), s,
+                store.color(s), false);
+            av.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+            items.add(new Ui.MenuItem(0, memberLabel(s),
+                role.isEmpty() ? "Team member" : role,
+                false, av, () -> callback.picked(slot)));
+        }
+        Ui.menuSheet(act, "Dedicate to\u2026",
+            "The owner agent gets this task in its team session.", items);
     }
 
     private void newTaskDialog() {
@@ -1576,12 +1575,14 @@ public class TeamPage {
         EditText title = new EditText(act);
         title.setHint("Task title");
         title.setSingleLine(true);
+        Ui.styleInput(title);
         col.addView(title);
         EditText details = new EditText(act);
         details.setHint("Details for the owner agent…");
         details.setMinLines(3);
+        Ui.styleInput(details);
         col.addView(details);
-        new AlertDialog.Builder(act)
+        Ui.builder(act)
             .setTitle("New task")
             .setView(col)
             .setPositiveButton("Choose owner", (d, w) -> {

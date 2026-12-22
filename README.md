@@ -11,8 +11,8 @@ lets those agents **work together in team group chats** inside one app.
 > web app: every slot is a WebView with its own data directory, so cookies and
 > logins never mix. There is no znode server and no znode account.
 
-Current version: **31.0** (versionCode 31) · minSdk 28 · targetSdk 34 ·
-pure Java, no Gradle, ~275 KB APK · **all features free, no plans, no paywall**
+Current version: **32.0** (versionCode 32) · minSdk 28 · targetSdk 34 ·
+pure Java, no Gradle, ~278 KB APK · **all features free, no plans, no paywall**
 
 ## Features
 
@@ -55,7 +55,12 @@ pure Java, no Gradle, ~275 KB APK · **all features free, no plans, no paywall**
   agent to the session you left.
 - **Diagnostics** — built-in log (view/copy/share) with no chat content, URLs,
   or tokens, for debugging DOM changes.
-- Lucide icons (ISC), black/white/blue theme from the znode logo.
+- **Polished UI (v32)** — the "+" button opens a rounded **New** sheet
+  (**Add agent** / **Make team** with icon tiles); Settings groups controls
+  first and tucks all manuals into one **Guides** folder; dialogs and menus
+  are rounded icon sheets throughout.
+- Lucide icons (ISC, official paths only), black/white/blue theme from the
+  znode logo.
 
 ## What znode deliberately does NOT do
 
@@ -73,7 +78,7 @@ Google sign-in is blocked inside embedded WebViews
 
 ## Install
 
-**APK:** download the signed APK (`znode-v31.apk`) from the
+**APK:** download the signed APK (`znode-v32.apk`) from the
 [latest GitHub Release](https://github.com/shafayet099/znode/releases/latest),
 or build it yourself (below) — it takes one script. Sign in to each slot
 with **email + code** (Google sign-in is blocked in WebViews). Updates

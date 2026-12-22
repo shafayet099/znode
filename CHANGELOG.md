@@ -2,6 +2,15 @@
 
 Full build-by-build log was kept during development; this is the short version.
 
+- **v32** — UI/UX polish pass: the "+" button opens a rounded **New**
+  bottom sheet (**Add agent** with Lucide `user-plus`, **Make team** —
+  renamed from "Create team" — with stacked agent avatars / Lucide `users`);
+  Settings groups controls first (**You & updates / App / Advanced**) and
+  tucks all manuals into one **Guides** folder (Lucide `book-open`) with
+  expandable sub-sections; every dialog/menu is now a rounded icon sheet
+  via a shared `Ui` helper (team/download/slot/mode/picker menus, styled
+  inputs and checkboxes). Official Lucide icon paths only — no hand-drawn
+  icons or logos.
 - **v31** — precise update-state wording: "behind / on the latest public
   release / ahead (dev build)" are now three distinct states with dynamic
   version numbers, so a build newer than the latest public release never

@@ -41,7 +41,7 @@ public class TeamStore {
         migrateIfNeeded();
     }
 
-    /** v21: slot processes may create a team while linking a
+    /** v21: slot processes may make a team while linking a
      *  session; main reloads from disk instead of overwriting with
      *  a stale in-memory root. All mutations save immediately, so
      *  reloading is safe. */
@@ -81,7 +81,7 @@ public class TeamStore {
                 // with no legacy data) must NOT invent a default
                 // "Team Room" — it hid the home empty-state guidance
                 // and confused first-run testers. Start with no teams;
-                // the FAB / Create team flow makes the first one.
+                // the FAB / Make team flow makes the first one.
                 root.put("schema", 2);
                 root.put("teams", new JSONArray());
                 save();

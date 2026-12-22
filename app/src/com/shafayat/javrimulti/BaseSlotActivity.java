@@ -42,7 +42,6 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
@@ -533,50 +532,56 @@ public abstract class BaseSlotActivity extends Activity {
     }
 
     private void showMenu(View anchor) {
-        PopupMenu menu = new PopupMenu(this, anchor);
-        menu.getMenu().add(0, 1, 0, "Reload page");
-        menu.getMenu().add(0, 2, 1, "Open Muse home");
-        menu.getMenu().add(0, 3, 2, desktopUa ? "Use mobile view" : "Use desktop view");
-        menu.getMenu().add(0, 4, 3, "Close slot (free RAM, keep login)");
-        menu.getMenu().add(0, 6, 4, "Downloads");
-        menu.getMenu().add(0, 7, 5, "Refresh weekly usage");
-        menu.getMenu().add(0, 8, 6, "Probe checklist");
-        menu.getMenu().add(0, 9, 7, "Profile");
+        // v32: rounded icon sheet instead of plain PopupMenu.
         SlotStore restoreStore = new SlotStore(this);
-        menu.getMenu().add(0, 10, 8, restoreStore.restoreLastSession()
-            ? "Restore last session: ON" : "Restore last session: OFF");
-        menu.getMenu().add(0, 11, 9, "Link this session to a team…");
-        menu.getMenu().add(0, 5, 10, "Reset slot (wipe login)");
-        menu.setOnMenuItemClickListener(item -> {
-            switch (item.getItemId()) {
-                case 1: reloadPage(); return true;
-                case 2: hideError(); openMainChat(); return true;
-                case 3: toggleUa(); return true;
-                case 4: closeSlotProcess(); return true;
-                case 6: openDownloads(); return true;
-                case 7: startUsageDiscovery(); return true;
-                case 8: showProbeOverlay(); return true;
-                case 9: showSlotProfileSheet(); return true;
-                case 10: {
-                    SlotStore st = new SlotStore(this);
-                    boolean on = !st.restoreLastSession();
-                    st.setRestoreLastSession(on);
-                    TopToast.show(this, on
-                        ? "Will reopen the session you left in this slot"
-                        : "Will open Muse main chat for this slot", true);
-                    return true;
-                }
-                case 11: showLinkSessionDialog(); return true;
-                case 5: confirmReset(); return true;
-                default: return false;
-            }
-        });
-        menu.show();
+        boolean restore = restoreStore.restoreLastSession();
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        items.add(new Ui.MenuItem(R.drawable.ic_rotate_cw, "Reload page",
+            null, () -> reloadPage()));
+        items.add(new Ui.MenuItem(R.drawable.ic_house, "Open Muse home",
+            "Main chat for " + myName(),
+            () -> { hideError(); openMainChat(); }));
+        items.add(new Ui.MenuItem(R.drawable.ic_smartphone,
+            desktopUa ? "Use mobile view" : "Use desktop view",
+            null, () -> toggleUa()));
+        items.add(new Ui.MenuItem(R.drawable.ic_download_bold, "Downloads",
+            "Files downloaded in znode", () -> openDownloads()));
+        items.add(new Ui.MenuItem(R.drawable.ic_zap, "Refresh weekly usage",
+            "Check " + myName() + "'s usage ring",
+            () -> startUsageDiscovery()));
+        items.add(new Ui.MenuItem(R.drawable.ic_activity, "Probe checklist",
+            "Team-session probe status", () -> showProbeOverlay()));
+        items.add(new Ui.MenuItem(R.drawable.ic_users, "Profile",
+            "Name, pic and usage for " + myName(),
+            () -> showSlotProfileSheet()));
+        items.add(new Ui.MenuItem(R.drawable.ic_clock,
+            "Restore last session: " + (restore ? "ON" : "OFF"),
+            restore ? "Reopens the session you left in this slot"
+                : "Opens Muse main chat for this slot",
+            () -> {
+                SlotStore st = new SlotStore(this);
+                boolean on = !st.restoreLastSession();
+                st.setRestoreLastSession(on);
+                TopToast.show(this, on
+                    ? "Will reopen the session you left in this slot"
+                    : "Will open Muse main chat for this slot", true);
+            }));
+        items.add(new Ui.MenuItem(R.drawable.ic_message_circle,
+            "Link this session to a team\u2026",
+            "Deliver team messages into this session only",
+            () -> showLinkSessionDialog()));
+        items.add(new Ui.MenuItem(R.drawable.ic_x,
+            "Close slot (free RAM, keep login)", null,
+            () -> closeSlotProcess()));
+        items.add(new Ui.MenuItem(R.drawable.ic_trash,
+            "Reset slot (wipe login)", "Login and site data are wiped",
+            true, null, () -> confirmReset()));
+        Ui.menuSheet(this, myName(), "Slot options", items);
     }
 
     private void confirmReset() {
         if (busyGuard()) return;
-        new android.app.AlertDialog.Builder(this)
+        Ui.builder(this)
             .setTitle("Reset " + myName() + "?")
             .setMessage("This wipes this slot's Muse login, cookies and site data. "
                 + "Other slots are not touched.")
@@ -643,7 +648,7 @@ public abstract class BaseSlotActivity extends Activity {
     @Override public void onBackPressed() {
         if (downloadBubble != null && downloadBubble.handleBack()) return;
         if (probeActive) {
-            new android.app.AlertDialog.Builder(this)
+            Ui.builder(this)
                 .setTitle("Probe in progress")
                 .setMessage("Cancel the session probe for " + myName()
                     + " and go back?")
@@ -657,7 +662,7 @@ public abstract class BaseSlotActivity extends Activity {
         }
         if (teamActive) {
             // Leaving now would strand the team job waiting forever.
-            new android.app.AlertDialog.Builder(this)
+            Ui.builder(this)
                 .setTitle("Team message in progress")
                 .setMessage(myName() + " is working on a team message. "
                     + "Cancel it and go back to the Team Room?")
@@ -1318,7 +1323,7 @@ public abstract class BaseSlotActivity extends Activity {
                     }
                 } catch (Throwable ignored) { }
                 if (downloading) {
-                    new android.app.AlertDialog.Builder(this)
+                    Ui.builder(this)
                         .setTitle("Download in progress")
                         .setMessage("Closing this slot stops its "
                             + "download. Close anyway?")
@@ -2699,7 +2704,7 @@ public abstract class BaseSlotActivity extends Activity {
         }
         final String url = web == null ? "" : web.getUrl();
         if (!TeamLinkStore.isSessionUrl(url)) {
-            new android.app.AlertDialog.Builder(this)
+            Ui.builder(this)
                 .setTitle("Link this session to a team")
                 .setMessage("This page is not a session yet ("
                     + pathShape(url) + "). First create or open the "
@@ -2726,35 +2731,33 @@ public abstract class BaseSlotActivity extends Activity {
                 : ""));
             ids.add(id);
         }
-        labels.add("＋ New team…");
-        new android.app.AlertDialog.Builder(this)
-            .setTitle("Link this session to a team")
-            .setMessage(myName() + " • " + pathShape(url)
-                + "\nTeam messages for the chosen team will be "
-                + "delivered into this session only.")
-            .setItems(labels.toArray(new String[0]), (d, which) -> {
-                if (which >= ids.size()) {
-                    promptNewTeamForLink(url);
-                } else {
-                    linkSessionToTeam(ids.get(which),
-                        teams.teamName(ids.get(which)), url);
-                }
-            })
-            .setNegativeButton("Cancel", null).show();
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        for (int i = 0; i < ids.size(); i++) {
+            final String id = ids.get(i);
+            items.add(new Ui.MenuItem(R.drawable.ic_users, labels.get(i),
+                "Team messages go into this session only",
+                () -> linkSessionToTeam(id, teams.teamName(id), url)));
+        }
+        items.add(new Ui.MenuItem(R.drawable.ic_plus, "New team\u2026",
+            "Make a team and link this session to it",
+            () -> promptNewTeamForLink(url)));
+        Ui.menuSheet(this, "Link this session to a team",
+            myName() + " \u2022 " + pathShape(url), items);
     }
 
     private void promptNewTeamForLink(final String url) {
         android.widget.EditText input = new android.widget.EditText(this);
         input.setHint("Team name, e.g. znodeTest");
         input.setSingleLine(true);
+        Ui.styleInput(input);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(20), dp(8), dp(20), 0);
         col.addView(input);
-        new android.app.AlertDialog.Builder(this)
+        Ui.builder(this)
             .setTitle("New team")
             .setView(col)
-            .setPositiveButton("Create + link", (d, w) -> {
+            .setPositiveButton("Make + link", (d, w) -> {
                 String name = input.getText().toString().trim();
                 if (name.isEmpty()) {
                     TopToast.show(this, "Give the team a name first", false);
@@ -2784,7 +2787,7 @@ public abstract class BaseSlotActivity extends Activity {
                     teams.setTeamMembers(id, members);
                 }
                 if (id == null) {
-                    TopToast.show(this, "Could not create team", false);
+                    TopToast.show(this, "Could not make team", false);
                     return;
                 }
                 linkSessionToTeam(id, name, url);

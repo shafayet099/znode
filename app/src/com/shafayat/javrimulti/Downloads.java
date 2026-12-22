@@ -1070,7 +1070,7 @@ public final class Downloads {
         } catch (Throwable ignored) { }
         if (e.isApk() && android.os.Build.VERSION.SDK_INT >= 26
                 && !act.getPackageManager().canRequestPackageInstalls()) {
-            new android.app.AlertDialog.Builder(act)
+            Ui.builder(act)
                 .setTitle("Allow installs from znode?")
                 .setMessage("Android needs your permission before znode "
                     + "can open an APK installer. Allow it on the next "

@@ -18,10 +18,10 @@ Status is honest: built does not always mean phone-proven. See
 - Dedicated team-session auto-setup for every member
 - 7-day usage chart over longer use
 - v27 audit fixes (team races, download store, animation, UI polish)
-- v30 tester-simulation fixes and v31 wording audit on more devices
+- v30 tester-simulation fixes, v31 wording audit and v32 UI polish on more devices
 
 ## Planned
-- Keep publishing signed APKs as GitHub Releases (v31.0 next)
+- Keep publishing signed APKs as GitHub Releases (v32.0 next)
 - More team-chat polish: reactions, pinned tasks, routing rules
 - Better first-run setup and recovery messages
 - Accessibility and small-screen layout pass
