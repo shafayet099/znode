@@ -18,7 +18,7 @@ import android.widget.TextView;
 import java.util.List;
 
 /**
- * v20 floating download bubble (Shafayat's request): while a file
+ * v20 floating download bubble (user request): while a file
  * downloads from chat, an animated bubble floats bottom-right above
  * the composer/chips; tapping pops a small panel with recent files
  * (tap = open/install, failed = retry, link to full Downloads).
@@ -167,7 +167,13 @@ public final class DownloadBubble {
         panel.setElevation(dp(26));
         panel.setTranslationZ(dp(26));
         panel.setPadding(dp(12), dp(10), dp(12), dp(8));
-        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(dp(290),
+        // v30 small screens: 290dp panel overflowed <314dp-wide
+        // displays; cap to screen width minus margins.
+        int screenDp = Math.round(act.getResources()
+            .getDisplayMetrics().widthPixels
+            / act.getResources().getDisplayMetrics().density);
+        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
+            dp(Math.max(220, Math.min(290, screenDp - 24))),
             FrameLayout.LayoutParams.WRAP_CONTENT);
         plp.gravity = Gravity.END | Gravity.BOTTOM;
         plp.setMargins(dp(12), 0, dp(12), dp(bottomDp + 62));
@@ -301,8 +307,18 @@ public final class DownloadBubble {
         }
     }
 
+    private long lastSweepAt = 0L;
+
     private void refresh() {
         try {
+            // v30: throttled stale-download sweep (process-death
+            // orphans) + blob stall sweep, from every bubble poll.
+            long sweepNow = System.currentTimeMillis();
+            if (sweepNow - lastSweepAt > 5000L) {
+                lastSweepAt = sweepNow;
+                Downloads.sweepStaleBlobs(act);
+                Downloads.sweepStale(act);
+            }
             List<Downloads.Entry> entries = Downloads.list(act);
             long now = System.currentTimeMillis();
             Downloads.Entry active = null;
@@ -339,13 +355,16 @@ public final class DownloadBubble {
             boolean dismissed = (active != null
                     && active.id.equals(dismissedActiveId))
                 || (active == null && latest != null
-                    && dismissedSig.equals(latest.id + ":"
-                        + latest.finished + ":" + latestStatus));
+                    && (latest.id.equals(dismissedActiveId)
+                        || dismissedSig.equals(latest.id + ":"
+                            + latest.finished + ":" + latestStatus)));
+            // v30: forceShow with no entries at all (poke after the
+            // entry was deleted) showed a red-X "failed" bubble.
             boolean show = !dismissed && (active != null || synthetic
                 || panelOpen
                 || (latestFinish > 0
                     && now - latestFinish < stayMs(latestStatus))
-                || now < forceShowUntil);
+                || (now < forceShowUntil && latest != null));
             if (!show && !panelOpen) {
                 if (bubble.getVisibility() != View.GONE) {
                     Diagnostics.log("download bubble hide reason=stay-expired"

@@ -77,7 +77,7 @@ public final class ProbeStore {
                 JSONObject s = new JSONObject();
                 s.put("key", STEP_KEYS[i]);
                 s.put("label", STEP_LABELS[i]);
-                s.put("status", "pending"); // pending|running|ok|failed|skipped
+                s.put("status", "pending"); // pending|running|ok|partial|failed|skipped
                 s.put("detail", "");
                 steps.put(s);
             }
@@ -88,6 +88,7 @@ public final class ProbeStore {
 
     public static void setStep(JSONObject state, String key, String status,
                                String detail) {
+        if (state == null || key == null) return;
         try {
             JSONArray steps = state.optJSONArray("steps");
             if (steps == null) return;
@@ -103,6 +104,7 @@ public final class ProbeStore {
     }
 
     public static String stepStatus(JSONObject state, String key) {
+        if (state == null || key == null) return "pending";
         try {
             JSONArray steps = state.optJSONArray("steps");
             if (steps != null) {
@@ -141,7 +143,8 @@ public final class ProbeStore {
     }
 
     public static String icon(String status) {
-        if ("ok".equals(status)) return "✓";
+        if ("ok".equals(status)) return "\u2713";
+        if ("partial".equals(status)) return "\u25d0";
         if ("running".equals(status)) return "…";
         if ("failed".equals(status)) return "✕";
         if ("skipped".equals(status)) return "–";

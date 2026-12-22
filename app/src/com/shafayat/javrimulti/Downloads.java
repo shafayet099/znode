@@ -79,6 +79,11 @@ public final class Downloads {
         public long downloaded = 0;
         public long created = 0;
         public long finished = 0;
+        // v30 heartbeat: last progress write. A "downloading" entry
+        // whose heartbeat stops (slot process killed / app closed)
+        // is failed honestly by sweepStale instead of spinning
+        // forever in the bubble and Downloads list.
+        public long updated = 0;
         public boolean cancelRequested = false;
 
         JSONObject toJson() {
@@ -90,6 +95,7 @@ public final class Downloads {
                 o.put("scheme", scheme); o.put("slot", slot);
                 o.put("total", total); o.put("downloaded", downloaded);
                 o.put("created", created); o.put("finished", finished);
+                o.put("updated", updated);
                 o.put("cancelRequested", cancelRequested);
             } catch (Exception ignored) { }
             return o;
@@ -110,6 +116,7 @@ public final class Downloads {
             e.downloaded = o.optLong("downloaded", 0);
             e.created = o.optLong("created", 0);
             e.finished = o.optLong("finished", 0);
+            e.updated = o.optLong("updated", e.created);
             e.cancelRequested = o.optBoolean("cancelRequested", false);
             return e;
         }
@@ -149,8 +156,14 @@ public final class Downloads {
                 out.write(arr.toString().getBytes(StandardCharsets.UTF_8));
             }
             if (!tmp.renameTo(metaFile(ctx))) {
-                metaFile(ctx).delete();
-                tmp.renameTo(metaFile(ctx));
+                // v30: never delete the only good metadata copy on
+                // rename failure; overwrite in place instead.
+                try (FileOutputStream out =
+                         new FileOutputStream(metaFile(ctx))) {
+                    out.write(arr.toString()
+                        .getBytes(StandardCharsets.UTF_8));
+                }
+                tmp.delete();
             }
         } catch (Throwable t) {
             Diagnostics.log("download meta failed: " + t);
@@ -224,11 +237,63 @@ public final class Downloads {
         });
     }
 
+    // v30: live http connections in THIS process, so Cancel can
+    // disconnect a stalled read immediately instead of waiting for
+    // the next chunk / 60s read timeout. Cross-process cancels
+    // still go through the metadata flag checked per chunk.
+    private static final Map<String, HttpURLConnection> ACTIVE_HTTP =
+        new ConcurrentHashMap<>();
+
     public static void requestCancel(Context ctx, String id) {
         update(ctx, id, e -> {
             if ("downloading".equals(e.status)) e.cancelRequested = true;
         });
+        HttpURLConnection conn = ACTIVE_HTTP.get(id);
+        if (conn != null) {
+            try { conn.disconnect(); } catch (Throwable ignored) { }
+        }
+        BlobSession s = BLOB_SESSIONS.get(id);
+        if (s != null) {
+            // Same-process blob: finish now instead of waiting for
+            // a chunk that may never come (page stalled).
+            killBlobSession(ctx, id);
+            complete(ctx, s.entry, "cancelled", "");
+        }
         Diagnostics.log("download cancel requested id=" + shortId(id));
+    }
+
+    /** v30: fail "downloading" entries whose heartbeat stopped
+     *  (owning process killed, app swiped away, slot closed).
+     *  180s is safely above the http 60s read timeout and the
+     *  blob 90s stall sweep, so a live slow download is never
+     *  failed by another process polling this. */
+    public static void sweepStale(Context ctx) {
+        try {
+            long now = System.currentTimeMillis();
+            for (Entry e : list(ctx)) {
+                if (!"downloading".equals(e.status)) continue;
+                if (BLOB_SESSIONS.containsKey(e.id)
+                        || ACTIVE_HTTP.containsKey(e.id)) continue;
+                long beat = Math.max(e.updated, e.created);
+                if (beat > 0 && now - beat > 180_000L) {
+                    e.status = "failed";
+                    e.finished = now;
+                    e.updated = now;
+                    e.error = "download interrupted (app or slot "
+                        + "closed) — tap Retry";
+                    update(ctx, e.id, cur -> {
+                        if ("downloading".equals(cur.status)) {
+                            cur.status = "failed";
+                            cur.finished = now;
+                            cur.updated = now;
+                            cur.error = e.error;
+                        }
+                    });
+                    Diagnostics.log("download stale-swept name=" + e.name);
+                    notifyProgress(ctx, e);
+                }
+            }
+        } catch (Throwable ignored) { }
     }
 
     public static void remove(Context ctx, String id) {
@@ -254,6 +319,11 @@ public final class Downloads {
         if (name == null) name = "";
         name = name.trim().replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_");
         while (name.startsWith(".")) name = name.substring(1);
+        // v30: trailing dots/spaces get stripped by MediaStore /
+        // filesystems, leaving list name != real file name.
+        while (name.endsWith(".") || name.endsWith(" ")) {
+            name = name.substring(0, name.length() - 1);
+        }
         if (name.isEmpty()) name = "download";
         if (name.length() > 120) {
             int dot = name.lastIndexOf('.');
@@ -347,6 +417,18 @@ public final class Downloads {
             s.uri = ctx.getContentResolver().insert(
                 MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
             if (s.uri == null) throw new Exception("MediaStore insert failed");
+            // v30 duplicate filename: MediaStore auto-renames to
+            // "name (1).ext"; read the real display name back so
+            // the Downloads list matches the file on disk.
+            try (android.database.Cursor c = ctx.getContentResolver()
+                    .query(s.uri, new String[]{
+                        MediaStore.Downloads.DISPLAY_NAME},
+                        null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    String real = c.getString(0);
+                    if (real != null && !real.isEmpty()) e.name = real;
+                }
+            } catch (Throwable ignored) { }
             s.out = ctx.getContentResolver().openOutputStream(s.uri, "w");
             if (s.out == null) throw new Exception("MediaStore open failed");
         } else {
@@ -411,8 +493,43 @@ public final class Downloads {
         return 7000 + (id.hashCode() & 0x3fffff); // v27: was %900, collisions cancelled wrong download
     }
 
+    private static volatile boolean notifDeniedLogged = false;
+
+    /** v30: POST_NOTIFICATIONS was declared but never requested,
+     *  so on Android 13+ download notifications silently never
+     *  appeared for fresh testers. Ask once, in context, at the
+     *  first download start (Activity contexts only). */
+    private static void maybeRequestNotifPermission(Context ctx) {
+        try {
+            if (Build.VERSION.SDK_INT < 33) return;
+            if (!(ctx instanceof android.app.Activity)) return;
+            if (ctx.checkSelfPermission(
+                    "android.permission.POST_NOTIFICATIONS")
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            ((android.app.Activity) ctx).requestPermissions(
+                new String[]{"android.permission.POST_NOTIFICATIONS"},
+                4711);
+        } catch (Throwable ignored) { }
+    }
+
     private static void notifyProgress(Context ctx, Entry e) {
         try {
+            if (Build.VERSION.SDK_INT >= 33
+                    && ctx.checkSelfPermission(
+                        "android.permission.POST_NOTIFICATIONS")
+                        != android.content.pm.PackageManager
+                            .PERMISSION_GRANTED) {
+                // Bubble/Downloads screen still show progress; the
+                // system notification is simply unavailable.
+                if (!notifDeniedLogged) {
+                    notifDeniedLogged = true;
+                    Diagnostics.log("download notifications not "
+                        + "permitted; bubble only");
+                }
+                return;
+            }
             ensureChannel(ctx);
             NotificationManager nm = (NotificationManager)
                 ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -477,7 +594,9 @@ public final class Downloads {
         e.mime = mimeForName(e.name, e.mime);
         e.total = total;
         e.created = System.currentTimeMillis();
+        e.updated = e.created;
         mutate(ctx, list -> list.add(e));
+        maybeRequestNotifPermission(ctx);
         Diagnostics.log("download start slot" + slot + " scheme=" + scheme
             + " name=" + e.name + " total=" + total);
         notifyProgress(ctx, e);
@@ -485,6 +604,7 @@ public final class Downloads {
     }
 
     private static void progress(Context ctx, Entry e, boolean force) {
+        e.updated = System.currentTimeMillis();
         update(ctx, e.id, cur -> {
             cur.downloaded = e.downloaded;
             cur.total = e.total;
@@ -492,6 +612,7 @@ public final class Downloads {
             cur.mime = e.mime;
             cur.uri = e.uri;
             cur.path = e.path;
+            cur.updated = e.updated;
         });
         notifyProgress(ctx, e);
     }
@@ -500,10 +621,12 @@ public final class Downloads {
                                  String error) {
         e.status = status;
         e.finished = System.currentTimeMillis();
+        e.updated = e.finished;
         e.error = error == null ? "" : error;
         update(ctx, e.id, cur -> {
             cur.status = e.status;
             cur.finished = e.finished;
+            cur.updated = e.updated;
             cur.error = e.error;
             cur.downloaded = e.downloaded;
             cur.total = e.total;
@@ -553,6 +676,19 @@ public final class Downloads {
     public static Entry startHttp(Context ctx, int slot, String url,
                                   String userAgent, String contentDisposition,
                                   String mime, long len, String nameHint) {
+        return startHttp(ctx, slot, url, userAgent, contentDisposition,
+            mime, len, nameHint, true);
+    }
+
+    /**
+     * v29: public downloads (app update APK) must not carry slot
+     * cookies — and must not touch CookieManager from the main
+     * process, which has no WebView data-directory suffix.
+     */
+    public static Entry startHttp(Context ctx, int slot, String url,
+                                  String userAgent, String contentDisposition,
+                                  String mime, long len, String nameHint,
+                                  boolean sendCookies) {
         String name = nameHint;
         if (name == null || name.isEmpty()) {
             name = nameFromDisposition(contentDisposition);
@@ -561,18 +697,26 @@ public final class Downloads {
             name = URLUtil.guessFileName(url, contentDisposition, mime);
         }
         Entry e = newEntry(ctx, slot, "https", name, mime, len);
-        POOL.execute(() -> downloadHttp(ctx, e, url, userAgent));
+        POOL.execute(() -> downloadHttp(ctx, e, url, userAgent,
+            sendCookies));
         return e;
     }
 
     private static void downloadHttp(Context ctx, Entry e, String url,
                                      String userAgent) {
+        downloadHttp(ctx, e, url, userAgent, true);
+    }
+
+    private static void downloadHttp(Context ctx, Entry e, String url,
+                                     String userAgent,
+                                     boolean sendCookies) {
         Sink sink = null;
         try {
             String current = url;
             HttpURLConnection conn = null;
             for (int hop = 0; hop <= 5; hop++) {
                 conn = (HttpURLConnection) new URL(current).openConnection();
+                ACTIVE_HTTP.put(e.id, conn);
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(20000);
                 conn.setReadTimeout(60000);
@@ -581,7 +725,8 @@ public final class Downloads {
                 }
                 // Slot cookies per hop (redirects may land on a signed
                 // CDN URL; only send cookies that belong to that host).
-                try {
+                // Public update downloads skip cookies entirely (v29).
+                if (sendCookies) try {
                     String cookies = CookieManager.getInstance()
                         .getCookie(current);
                     if (cookies != null && !cookies.isEmpty()) {
@@ -636,9 +781,17 @@ public final class Downloads {
             complete(ctx, e, "cancelled", "");
         } catch (Throwable t) {
             if (sink != null) finishSink(ctx, sink, false);
-            complete(ctx, e, "failed",
-                t.getMessage() == null ? t.getClass().getSimpleName()
-                    : t.getMessage());
+            // v30: Cancel disconnects the socket, which surfaces
+            // here as an IOException — report cancelled, not failed.
+            if (cancelWanted(ctx, e.id)) {
+                complete(ctx, e, "cancelled", "");
+            } else {
+                complete(ctx, e, "failed",
+                    t.getMessage() == null ? t.getClass().getSimpleName()
+                        : t.getMessage());
+            }
+        } finally {
+            ACTIVE_HTTP.remove(e.id);
         }
     }
 
@@ -836,10 +989,12 @@ public final class Downloads {
         if (e == null) return false;
         e.status = "downloading"; e.error = ""; e.downloaded = 0;
         e.total = -1; e.finished = 0; e.cancelRequested = false; e.uri = ""; e.path = "";
+        e.updated = System.currentTimeMillis();
         update(ctx, id, cur -> {
             cur.status = "downloading"; cur.error = "";
             cur.downloaded = 0; cur.total = -1;
             cur.finished = 0; cur.cancelRequested = false; cur.uri = ""; cur.path = "";
+            cur.updated = e.updated;
         });
         killBlobSession(ctx, id);
         BlobSession bs = new BlobSession(); bs.entry = e;
@@ -858,10 +1013,12 @@ public final class Downloads {
         killBlobSession(ctx, id);
         e.scheme = "https"; e.status = "downloading"; e.error = "";
         e.downloaded = 0; e.total = -1; e.finished = 0; e.cancelRequested = false;
+        e.updated = System.currentTimeMillis();
         update(ctx, id, cur -> {
             cur.scheme = "https"; cur.status = "downloading";
             cur.error = ""; cur.downloaded = 0; cur.total = -1;
             cur.finished = 0; cur.cancelRequested = false;
+            cur.updated = e.updated;
         });
         Diagnostics.log("download layer slot" + e.slot
             + " scheme=https name=" + e.name + " via=alt-link");
@@ -873,7 +1030,10 @@ public final class Downloads {
     public static void markFailed(Context ctx, String id, String reason) {
         Entry e = get(ctx, id);
         if (e == null) return;
-        BLOB_SESSIONS.remove(id);
+        // v30: kill (close sink + mark dead), not just remove —
+        // a bare remove leaked the pending MediaStore file and
+        // let in-flight chunks keep writing to it.
+        killBlobSession(ctx, id);
         complete(ctx, e, "failed", reason);
     }
 
@@ -889,6 +1049,7 @@ public final class Downloads {
     /** v20: open/install a finished entry (shared by Downloads screen
      *  and floating bubble). Android confirms every APK install. */
     public static void openEntry(android.app.Activity act, Entry e) {
+        if (act == null || e == null) return;
         android.net.Uri uri = null;
         if (e.uri != null && !e.uri.isEmpty()) uri = android.net.Uri.parse(e.uri);
         else if (e.path != null && !e.path.isEmpty())
@@ -897,6 +1058,16 @@ public final class Downloads {
             TopToast.show(act, "File is missing", true);
             return;
         }
+        // v30: file deleted outside znode (Files app) used to fall
+        // through to a misleading "No app can open" toast.
+        try (android.database.Cursor c = act.getContentResolver()
+                .query(uri, null, null, null, null)) {
+            if (c != null && !c.moveToFirst()) {
+                TopToast.show(act,
+                    "File is missing (deleted outside znode?)", true);
+                return;
+            }
+        } catch (Throwable ignored) { }
         if (e.isApk() && android.os.Build.VERSION.SDK_INT >= 26
                 && !act.getPackageManager().canRequestPackageInstalls()) {
             new android.app.AlertDialog.Builder(act)

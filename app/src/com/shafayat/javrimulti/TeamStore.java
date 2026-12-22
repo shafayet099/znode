@@ -76,6 +76,17 @@ public class TeamStore {
             if (root.optJSONArray("teams") != null) return; // already v2 (even if empty)
             JSONArray oldTimeline = root.optJSONArray("timeline");
             JSONArray oldTasks = root.optJSONArray("tasks");
+            if (oldTimeline == null && oldTasks == null) {
+                // v30 tester audit: fresh install (or unreadable store
+                // with no legacy data) must NOT invent a default
+                // "Team Room" — it hid the home empty-state guidance
+                // and confused first-run testers. Start with no teams;
+                // the FAB / Create team flow makes the first one.
+                root.put("schema", 2);
+                root.put("teams", new JSONArray());
+                save();
+                return;
+            }
             JSONObject team = new JSONObject();
             team.put("id", DEFAULT_TEAM_ID);
             team.put("name", "Team Room");
@@ -156,7 +167,10 @@ public class TeamStore {
 
     public String createTeam(String name, List<Integer> members) {
         try {
-            String id = "team" + System.currentTimeMillis();
+            // v30: millis alone collides on fast double-create.
+            String id = "team" + System.currentTimeMillis() + "_"
+                + Integer.toHexString(
+                    new java.util.Random().nextInt(0xffffff));
             JSONObject t = new JSONObject();
             t.put("id", id);
             t.put("name", name == null || name.trim().isEmpty() ? "New Team" : name.trim());
@@ -198,19 +212,39 @@ public class TeamStore {
         try { root.put("teams", kept); } catch (Exception ignored) { }
         JSONObject job = pendingJob();
         if (job != null && id.equals(job.optString("teamId"))) {
+            // v30: deleting a team mid-round must stop the waiting
+            // slot, not leave it working on a deleted team's message.
+            int waiting = job.optInt("waitingSlot", 0);
+            if (waiting >= 1 && waiting <= SlotStore.SLOT_COUNT) {
+                writeFile(cancelFile(waiting), "cancel");
+                try { requestFile(waiting).delete(); }
+                catch (Throwable ignored) { }
+            }
             root.remove("pendingJob");
         }
         save();
+        // v30: drop this team's session links too, so a later team
+        // can never inherit a deleted team's linked sessions.
+        try { TeamLinkStore.removeTeam(ctx, id); }
+        catch (Throwable ignored) { }
     }
 
     private JSONArray membersArray(List<Integer> members) {
         JSONArray a = new JSONArray();
         if (members != null) {
             for (int s : members) {
-                if (s >= 1 && s <= SlotStore.SLOT_COUNT) a.put(s);
+                if (s >= 1 && s <= SlotStore.SLOT_COUNT
+                        && !membersOfList(a, s)) a.put(s);
             }
         }
         return a;
+    }
+
+    private boolean membersOfList(JSONArray a, int slot) {
+        for (int i = 0; i < a.length(); i++) {
+            if (a.optInt(i, 0) == slot) return true;
+        }
+        return false;
     }
 
     public List<Integer> membersOf(String id) {
@@ -325,7 +359,9 @@ public class TeamStore {
         if (team == null) return null;
         try {
             JSONObject t = new JSONObject();
-            t.put("id", System.currentTimeMillis());
+            // v30: millis alone collides on fast double-add.
+            t.put("id", System.currentTimeMillis() * 1000L
+                + new java.util.Random().nextInt(1000));
             t.put("title", title);
             t.put("details", details);
             t.put("owner", owner);
@@ -389,7 +425,10 @@ public class TeamStore {
     public File resultFile(int slot) { return new File(teamDir, "res" + slot + ".json"); }
     public File cancelFile(int slot) { return new File(teamDir, "cancel" + slot); }
 
-    private static final int MAX_FILE_BYTES = 2 * 1024 * 1024;
+    // v30: 2 MB was reachable by a busy team's timeline (200 entries
+    // of long replies); past it load() failed and the store looked
+    // empty. 8 MB keeps IPC files bounded without losing teams.
+    private static final int MAX_FILE_BYTES = 8 * 1024 * 1024;
 
     public static String readFile(File f) {
         try {

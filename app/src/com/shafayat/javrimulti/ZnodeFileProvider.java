@@ -34,14 +34,17 @@ public class ZnodeFileProvider extends ContentProvider {
 
     private File fileFor(Uri uri) {
         String name = uri.getLastPathSegment();
-        if (name == null) return null;
+        if (name == null || getContext() == null) return null;
         name = Downloads.sanitizeName(name);
-        File dir = new File(getContext().getExternalFilesDir(
-            Environment.DIRECTORY_DOWNLOADS), "znode");
+        File base = getContext().getExternalFilesDir(
+            Environment.DIRECTORY_DOWNLOADS);
+        if (base == null) return null;
+        File dir = new File(base, "znode");
         File f = new File(dir, name);
         try {
             // Path traversal guard: must stay inside the downloads dir.
-            if (!f.getCanonicalPath().startsWith(dir.getCanonicalPath())) {
+            if (!f.getCanonicalPath()
+                    .startsWith(dir.getCanonicalPath() + File.separator)) {
                 return null;
             }
         } catch (Exception e) {
@@ -56,12 +59,13 @@ public class ZnodeFileProvider extends ContentProvider {
             throws FileNotFoundException {
         File f = fileFor(uri);
         if (f == null || !f.exists()) throw new FileNotFoundException();
-        int m = mode != null && mode.contains("w")
-            ? ParcelFileDescriptor.MODE_WRITE_ONLY
-                | ParcelFileDescriptor.MODE_CREATE
-                | ParcelFileDescriptor.MODE_TRUNCATE
-            : ParcelFileDescriptor.MODE_READ_ONLY;
-        return ParcelFileDescriptor.open(f, m);
+        // v30: read-only provider. A granted viewer/installer must
+        // never truncate the downloaded file through this URI.
+        if (mode != null && (mode.contains("w") || mode.contains("+"))) {
+            throw new FileNotFoundException("read-only");
+        }
+        return ParcelFileDescriptor.open(
+            f, ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
     @Override public String getType(Uri uri) {

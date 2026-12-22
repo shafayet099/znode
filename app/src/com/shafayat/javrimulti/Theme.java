@@ -4,7 +4,7 @@ import android.content.Context;
 import android.graphics.Color;
 import android.provider.Settings;
 
-/** znode theme, sampled from Shafayat's logo: near-black tile #0B0B10,
+/** znode theme, sampled from the znode logo: near-black tile #0B0B10,
  *  white Z, blue node dot #2B3BFF. */
 public final class Theme {
     private Theme() { }

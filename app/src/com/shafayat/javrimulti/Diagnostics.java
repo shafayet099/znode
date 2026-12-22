@@ -17,7 +17,7 @@ import java.util.Locale;
  * Bounded on-phone diagnostics log (app-private file, shared by all
  * processes of this app). Records crashes, renderer-gone events,
  * avatar/name grab results and team-job failures — never chat content.
- * Shafayat can view/copy/share/clear it from About > Diagnostics.
+ * The user can view/copy/share/clear it from About > Diagnostics.
  */
 public final class Diagnostics {
     private Diagnostics() { }

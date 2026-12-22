@@ -123,7 +123,10 @@ public class SlotStore {
         int words = t.split("\\s+").length;
         if (words > 4) return "too-many-words";
         // Mostly letters/numbers/spaces/hyphen/underscore.
-        if (!t.matches("[\\p{L}\\p{N} _\\-']+")) return "bad-chars";
+        // v30: \p{M} (combining marks) required — Bangla vowel
+        // signs are marks, so a Bangla agent name was always
+        // rejected and the slot never became a named agent.
+        if (!t.matches("[\\p{L}\\p{M}\\p{N} _\\-']+")) return "bad-chars";
         return null;
     }
 
@@ -142,7 +145,8 @@ public class SlotStore {
     }
 
     public String role(int slot) {
-        return prefs.getString("role" + slot, "");
+        String r = prefs.getString("role" + slot, "");
+        return r == null ? "" : r;
     }
 
     public int colorIndex(int slot) {
@@ -162,13 +166,31 @@ public class SlotStore {
     }
 
     public void setName(int slot, String name) {
-        if (name != null && name.trim().equalsIgnoreCase("Slot " + slot)) {
+        String clean = name == null ? "" : name.trim();
+        if (clean.isEmpty() || clean.equalsIgnoreCase("Slot " + slot)) {
             clearManualName(slot);
             return;
         }
+        // v30: cap pasted mega-names; they break chips/headers and
+        // bloat every team charter.
+        if (clean.length() > 40) clean = clean.substring(0, 40).trim();
         // Manual edit: fetched name must never override this afterwards.
-        prefs.edit().putString("name" + slot, name)
+        prefs.edit().putString("name" + slot, clean)
             .putBoolean("nameManual" + slot, true).apply();
+    }
+
+    /** v30: slot reset — delete every identity/avatar/session file
+     *  for this slot. Without this the home list kept showing the
+     *  wiped agent as connected and teams kept sending to the slot.
+     *  Manual name/role live in main-process prefs (not multi-
+     *  process safe to write from a slot); see report. */
+    public void clearSlotFiles(int slot) {
+        try { identityFile(slot).delete(); } catch (Throwable ignored) { }
+        try { customAvatarFile(slot).delete(); } catch (Throwable ignored) { }
+        try { autoAvatarFile(slot).delete(); } catch (Throwable ignored) { }
+        deleteAnimatedAvatar(slot);
+        deleteAnimatedFrames(slot);
+        clearLastSessionUrl(slot);
     }
 
     public void setRole(int slot, String role) {
@@ -247,14 +269,10 @@ public class SlotStore {
 
     public void saveLastSessionUrl(int slot, String url) {
         if (!isRestorableUrl(url)) return;
-        try {
-            File f = new File(sessionDir(), "slot" + slot + ".url");
-            File tmp = new File(sessionDir(), "slot" + slot + ".url.tmp");
-            java.io.FileOutputStream out = new java.io.FileOutputStream(tmp);
-            out.write(url.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            out.close();
-            if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f); }
-        } catch (Throwable ignored) { }
+        // v30: shared writeFile = per-process tmp + no delete-on-
+        // rename-failure (the old code could delete the good copy).
+        TeamStore.writeFile(
+            new File(sessionDir(), "slot" + slot + ".url"), url);
     }
 
     public void clearLastSessionUrl(int slot) {
@@ -262,9 +280,70 @@ public class SlotStore {
         catch (Throwable ignored) { }
     }
 
-    /** Restore toggle, default ON (Shafayat asked for it). */
+    /** Restore toggle, default ON (user-requested). */
     public boolean restoreLastSession() {
         return !new File(sessionDir(), "restore-off").exists();
+    }
+
+    // ---------- Owner name (v28) ----------
+    // The human's own name, shown to their agents in team charters,
+    // envelopes and task dedications. Stored in a plain file (not
+    // SharedPreferences) so slot processes can read it too. The
+    // default is "Owner": About prefills it, clearing the field and
+    // saving resets to it, and ownerName() never returns empty, so
+    // agent-facing text always reads e.g. "Owner says: ..." or
+    // "Cancelled by Owner." until the human sets their own name.
+
+    public static final String DEFAULT_OWNER_NAME = "Owner";
+
+    private File ownerNameFile() {
+        return new File(ctx.getFilesDir(), "owner-name.txt");
+    }
+
+    /** Owner name as typed in About; "Owner" when unset/cleared. */
+    public String ownerName() {
+        try {
+            String t = TeamStore.readFile(ownerNameFile());
+            String clean = t == null ? "" : sanitizeOwnerName(t);
+            return clean.isEmpty() ? DEFAULT_OWNER_NAME : clean;
+        } catch (Throwable e) {
+            return DEFAULT_OWNER_NAME;
+        }
+    }
+
+    /** Owner name for agent-facing text; same as ownerName(). */
+    public String ownerLabel() {
+        return ownerName();
+    }
+
+    /** True only when the name was actually written (v31: the
+     *  About toast must not claim "Saved" on a swallowed IO error). */
+    public boolean setOwnerName(String name) {
+        String clean = sanitizeOwnerName(name);
+        if (clean.isEmpty()) clean = DEFAULT_OWNER_NAME;
+        try {
+            File f = ownerNameFile();
+            File tmp = new File(ctx.getFilesDir(),
+                "owner-name.txt.tmp." + android.os.Process.myPid());
+            java.io.FileOutputStream out = new java.io.FileOutputStream(tmp);
+            out.write(clean.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.getFD().sync();
+            out.close();
+            boolean moved = tmp.renameTo(f);
+            if (!moved) { f.delete(); moved = tmp.renameTo(f); }
+            return moved && clean.equals(ownerName());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** One line, no control chars, capped — it goes into prompts. */
+    public static String sanitizeOwnerName(String name) {
+        if (name == null) return "";
+        String t = name.replaceAll("[\\p{Cntrl}]", " ")
+            .replaceAll("\\s+", " ").trim();
+        if (t.length() > 40) t = t.substring(0, 40).trim();
+        return t;
     }
 
     public void setRestoreLastSession(boolean on) {
@@ -394,7 +473,7 @@ public class SlotStore {
     /** Why an auto-grabbed image is not a real agent portrait, or null if
      *  it passes. Rejects document/file icons (mostly white), the default
      *  Muse blob (cream/beige, almost no dark or vivid pixels — v5 stored
-     *  it for both javri and furi), blank/transparent canvas captures and
+     *  it for both connected agents), blank/transparent canvas captures and
      *  extreme aspect ratios. Sampled pixels only; never throws. */
     public static String avatarRejectReason(Bitmap bmp) {
         try {

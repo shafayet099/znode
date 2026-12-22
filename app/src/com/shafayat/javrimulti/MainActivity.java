@@ -100,6 +100,11 @@ public class MainActivity extends Activity implements TeamPage.Host {
     private DownloadBubble downloadBubble;
     private TextView probeStatusView;
     private boolean usageToggleSyncing = false;
+    // v29 update check state (manual only).
+    private TextView updateDetailView;
+    private View updateRowView;
+    private boolean updateChecking = false;
+    private String updateWatchId = "";
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -125,7 +130,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
 
         // v15: pages are NOT all kept in the frame (v12-v14 home
-        // collapsed to a centered header on Shafayat's phone while
+        // collapsed to a centered header on the user's phone while
         // team/about looked fine). showPage() swaps exactly ONE page
         // child into the frame; the FAB overlay stays on top.
         homePage = buildHomePage();
@@ -241,7 +246,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         rail.setLayoutParams(new LinearLayout.LayoutParams(
             dp(64), LinearLayout.LayoutParams.MATCH_PARENT));
 
-        // znode home mark: EXACT tile asset from Shafayat's supplied logo
+        // znode home mark: EXACT tile asset from the supplied logo
         // (v11 — v10 hand-drew "Z●" text and the dot sat in the wrong place).
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.znode_logo);
@@ -335,7 +340,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         int active = activeSlot();
         int connected = 0;
         // v9 rail: ONLY connected agents, growing as agents connect
-        // (javri+furi+add = 3 circles now; a third agent makes 4), plus
+        // (2 agents + add = 3 circles; a third agent makes 4), plus
         // an add-slot + button while a free slot remains (max 6 total).
         // No numbered empty-slot circles.
         for (int slot = 1; slot <= SlotStore.SLOT_COUNT; slot++) {
@@ -410,7 +415,8 @@ public class MainActivity extends Activity implements TeamPage.Host {
         for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
             if (isEmptySlot(s)) { openSlot(s, null); return; }
         }
-        TopToast.show(this, "All 6 slots are connected", false);
+        TopToast.show(this, "All 6 slots already have an agent \u2014 "
+                + "reset a slot to reuse it", true);
     }
 
     private boolean isRecent(int slot) {
@@ -443,7 +449,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT));
 
-        // Header: wordmark only + search toggle (v12 — Shafayat liked the
+        // Header: wordmark only + search toggle (v12 — the user liked the
         // old header here; the tile logo lives in the rail, not repeated
         // beside the name).
         LinearLayout header = new LinearLayout(this);
@@ -478,7 +484,12 @@ public class MainActivity extends Activity implements TeamPage.Host {
         header.addView(titleDot);
         // Tiny version label so a screenshot proves the installed build.
         TextView verLabel = new TextView(this);
-        verLabel.setText("v27");
+        // v31: derived from the installed versionName, never a
+        // hardcoded label that can claim the wrong build.
+        String installed = UpdateCheck.currentVersion(this);
+        int dot = installed.indexOf('.');
+        verLabel.setText("v" + (dot > 0
+            ? installed.substring(0, dot) : installed));
         verLabel.setTextColor(MUTED);
         verLabel.setTextSize(11);
         LinearLayout.LayoutParams verLp = new LinearLayout.LayoutParams(
@@ -859,7 +870,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         String role = store.role(slot).trim();
         String status;
         if (empty) status = "Slot " + slot + " is empty — tap to log in";
-        else if (recent) status = "online";
+        else if (recent) status = "opened recently";
         else if (opened > 0) status = "last opened " + DateUtils
             .getRelativeTimeSpanString(opened, System.currentTimeMillis(),
                 DateUtils.MINUTE_IN_MILLIS);
@@ -972,7 +983,8 @@ public class MainActivity extends Activity implements TeamPage.Host {
         if (homePage == null) return;
         homePage.post(() -> {
             try {
-                String line = "home-layout v27 root="
+                String line = "home-layout version="
+                    + UpdateCheck.currentVersion(this) + " root="
                     + sizeOf(rootView) + " pages=" + sizeOf(pagesFrame)
                     + " home=" + sizeOf(homePage)
                     + " homeTop=" + (homePage == null ? -1 : homePage.getTop())
@@ -1367,6 +1379,12 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     private View settingsActionRow(int icon, String title, String detail,
                                    View.OnClickListener action) {
+        return settingsActionRow(icon, title, detail, action, null);
+    }
+
+    private View settingsActionRow(int icon, String title, String detail,
+                                   View.OnClickListener action,
+                                   TextView[] detailOut) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1402,6 +1420,9 @@ public class MainActivity extends Activity implements TeamPage.Host {
         detailView.setTextSize(13);
         detailView.setLineSpacing(0, 1.3f);
         texts.addView(detailView);
+        if (detailOut != null && detailOut.length > 0) {
+            detailOut[0] = detailView;
+        }
         row.addView(texts);
         ImageView chevron = Icons.view(this, R.drawable.ic_chevron_right,
             MUTED, 20);
@@ -1445,13 +1466,26 @@ public class MainActivity extends Activity implements TeamPage.Host {
         ptexts.setPadding(dp(14), 0, 0, 0);
         // Tile logo only here too (v12) — no wordmark repeated beside it.
         TextView psub = new TextView(this);
-        psub.setText("Version 27.0 • made for Shafayat\nAll features free, no plans, no paywall\nIcons: Lucide (ISC License, lucide.dev)");
+        psub.setText("Installed version " + UpdateCheck.currentVersion(this)
+            + " \u2022 free & open source\nAll features free, no plans, no paywall\nIcons: Lucide (ISC License, lucide.dev)");
         psub.setTextColor(MUTED);
         psub.setTextSize(13);
         psub.setLineSpacing(0, 1.3f);
         ptexts.addView(psub);
         profile.addView(ptexts);
         col.addView(profile);
+
+        col.addView(buildOwnerNameRow());
+
+        // v29: manual update check against public GitHub releases.
+        TextView[] updateDetailOut = new TextView[1];
+        updateRowView = settingsActionRow(R.drawable.ic_rotate_cw,
+            "Check for updates",
+            "Installed version " + UpdateCheck.currentVersion(this)
+            + ". Tap to check GitHub for the latest public release.",
+            v -> checkForUpdates(), updateDetailOut);
+        updateDetailView = updateDetailOut[0];
+        col.addView(updateRowView);
 
         col.addView(settingsRow(R.drawable.ic_users, "Agents, names & pics",
             "Long-press a chat row or rail avatar to open the profile editor: "
@@ -1488,7 +1522,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             "Test whether znode can create, rename, save and reopen a "
             + "dedicated team session in one agent's account — with a "
             + "live checklist. The probe message is sent only into a "
-            + "verified session. Run javri first, then furi.",
+            + "verified session. Run one agent first, then another.",
             v -> probePickSlot()));
 
         // Diagnostics row (expandable, preserved behavior).
@@ -1503,7 +1537,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         diagSection.addView(diagTitle);
         TextView diagHint = new TextView(this);
         diagHint.setText("If znode crashes or a name/pic grab fails, the reason is "
-            + "recorded here (no chat content). Copy or share this log to javri "
+            + "recorded here (no chat content). Copy or share this log "
             + "so the exact cause can be fixed.");
         diagHint.setTextColor(MUTED);
         diagHint.setTextSize(13);
@@ -1855,10 +1889,17 @@ public class MainActivity extends Activity implements TeamPage.Host {
             col.addView(cb);
             boxes.add(cb);
         }
-        new AlertDialog.Builder(this)
+        AlertDialog dlg = new AlertDialog.Builder(this)
             .setTitle("Create team")
             .setView(col)
-            .setPositiveButton("Create", (d, w) -> {
+            .setPositiveButton("Create", null)
+            .setNegativeButton("Cancel", null)
+            .create();
+        dlg.show();
+        // v30 tester-sim: validate without dismissing, so a
+        // 0-member tap does not lose the typed team name.
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+            .setOnClickListener(v -> {
                 String name = nameInput.getText().toString().trim();
                 if (name.isEmpty()) name = "New Team";
                 List<Integer> members = new ArrayList<>();
@@ -1870,11 +1911,10 @@ public class MainActivity extends Activity implements TeamPage.Host {
                     return;
                 }
                 String id = teamStore.createTeam(name, members);
+                dlg.dismiss();
                 buildGrid();
                 if (id != null) openTeam(id);
-            })
-            .setNegativeButton("Cancel", null)
-            .show();
+            });
     }
 
     private void renameTeamDialog(String teamId) {
@@ -1890,6 +1930,10 @@ public class MainActivity extends Activity implements TeamPage.Host {
             .setTitle("Rename team")
             .setView(col)
             .setPositiveButton("Save", (d, w) -> {
+                if (input.getText().toString().trim().isEmpty()) {
+                    TopToast.show(this, "Team name can't be empty", false);
+                    return;
+                }
                 teamStore.renameTeam(teamId, input.getText().toString());
                 teamPage.refreshAll();
                 buildGrid();
@@ -1916,7 +1960,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         }
         if (slots.isEmpty()) {
             TextView none = new TextView(this);
-            none.setText("No connected agents yet.");
+            none.setText("No agents set up yet.");
             none.setTextColor(MUTED);
             col.addView(none);
         }
@@ -1976,7 +2020,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
         TextView slotLabel = new TextView(this);
         slotLabel.setText("Slot " + slot + (store.isNamedAgent(slot)
-            ? "  •  connected" : "  •  not connected yet"));
+            ? "  \u2022  agent set up" : "  \u2022  no agent yet"));
         slotLabel.setTextColor(MUTED);
         slotLabel.setTextSize(12);
         slotLabel.setPadding(0, dp(8), 0, dp(12));
@@ -1985,7 +2029,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         // v18 weekly usage: big ring + stats + 7-day chart + Refresh.
         col.addView(buildUsageSection(slot, dialog));
 
-        EditText nameInput = editorField("Agent name (e.g. javri)",
+        EditText nameInput = editorField("Agent name",
             store.isNamedAgent(slot) ? store.name(slot) : "");
         col.addView(nameInput);
         EditText roleInput = editorField("Role / title (e.g. Manager, Researcher)",
@@ -2040,7 +2084,14 @@ public class MainActivity extends Activity implements TeamPage.Host {
             refreshEditorAvatar(slot, nameInput.getText().toString());
             buildGrid();
             teamPage.refreshAll();
-            TopToast.show(this, "Using fetched pic for " + store.name(slot), false);
+            boolean hasFetched = store.avatarFile(slot) != null
+                || store.animatedAvatarFile(slot) != null
+                || store.animatedFramesFile(slot) != null;
+            TopToast.show(this, hasFetched
+                ? "Using fetched pic for " + store.name(slot)
+                : "No fetched pic yet for " + store.name(slot)
+                    + " \u2014 open the slot so znode can grab one",
+                false);
         }));
         col.addView(editorButton("Remove profile pic", false, v -> {
             try { store.customAvatarFile(slot).delete(); } catch (Throwable ignored) { }
@@ -2234,8 +2285,9 @@ public class MainActivity extends Activity implements TeamPage.Host {
                         try (FileOutputStream fos = new FileOutputStream(tmp)) {
                             bmp.compress(Bitmap.CompressFormat.JPEG, 88, fos);
                         }
-                        if (!tmp.renameTo(out)) { out.delete(); tmp.renameTo(out); }
-                        ok = true;
+                        boolean moved = tmp.renameTo(out);
+                        if (!moved) { out.delete(); moved = tmp.renameTo(out); }
+                        ok = moved && out.exists() && out.length() > 0;
                     }
                 }
             } catch (Throwable ignored) { }
@@ -2266,7 +2318,30 @@ public class MainActivity extends Activity implements TeamPage.Host {
             .setTitle("Reset " + store.name(slot) + "?")
             .setMessage("This wipes this slot's Muse login, cookies and site data. "
                 + "Other slots are not touched. You will need to log in again in this slot.")
-            .setPositiveButton("Reset", (d, w) -> openSlot(slot, "reset"))
+            .setPositiveButton("Reset", (d, w) -> {
+                // v30 tester-sim: slot-side reset clears identity/
+                // links/usage; main-process manual name/role and
+                // team memberships must go too, or the wiped slot
+                // still shows as a connected agent.
+                try {
+                    store.clearManualName(slot);
+                    store.setRole(slot, "");
+                    org.json.JSONArray ts = teamStore.teams();
+                    for (int i = 0; i < ts.length(); i++) {
+                        org.json.JSONObject tm = ts.optJSONObject(i);
+                        if (tm == null) continue;
+                        String tid = tm.optString("id");
+                        java.util.List<Integer> ms =
+                            teamStore.membersOf(tid);
+                        if (ms.contains(slot)) {
+                            ms.remove(Integer.valueOf(slot));
+                            teamStore.setTeamMembers(tid, ms);
+                        }
+                    }
+                } catch (Throwable ignored) { }
+                openSlot(slot, "reset");
+                buildGrid();
+            })
             .setNegativeButton("Cancel", null)
             .show();
     }
@@ -2286,6 +2361,240 @@ public class MainActivity extends Activity implements TeamPage.Host {
     }
 
     // ---------- v18 weekly usage: toggle, profile section, chart ----------
+
+    /** v28: the human's own name, shown to their agents in team
+     *  charters/envelopes/tasks. Defaults to "Owner" (prefilled);
+     *  clearing the field and saving resets to "Owner". */
+    private View buildOwnerNameRow() {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout iconView = new FrameLayout(this);
+        ImageView iconImg = Icons.view(this, R.drawable.ic_users,
+            Theme.ACCENT_LIGHT, 20);
+        FrameLayout.LayoutParams iilp =
+            new FrameLayout.LayoutParams(dp(20), dp(20));
+        iilp.gravity = Gravity.CENTER;
+        iconImg.setLayoutParams(iilp);
+        iconView.addView(iconImg);
+        GradientDrawable ibg = new GradientDrawable();
+        ibg.setShape(GradientDrawable.OVAL);
+        ibg.setColor(Theme.CARD);
+        ibg.setStroke(dp(1), Theme.BORDER);
+        iconView.setBackground(ibg);
+        iconView.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(40)));
+        head.addView(iconView);
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(dp(14), 0, 0, 0);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView titleView = new TextView(this);
+        titleView.setText("Your name (shown to your agents)");
+        titleView.setTextColor(Color.WHITE);
+        titleView.setTextSize(16);
+        texts.addView(titleView);
+        TextView detailView = new TextView(this);
+        detailView.setText("Used in team messages, e.g. \"Owner says: …\". "
+            + "Change it to your name if you like; clearing it resets "
+            + "to \"Owner\". Stored only on this phone.");
+        detailView.setTextColor(MUTED);
+        detailView.setTextSize(13);
+        detailView.setLineSpacing(0, 1.3f);
+        texts.addView(detailView);
+        head.addView(texts);
+        wrap.addView(head);
+        LinearLayout editRow = new LinearLayout(this);
+        editRow.setOrientation(LinearLayout.HORIZONTAL);
+        editRow.setGravity(Gravity.CENTER_VERTICAL);
+        editRow.setPadding(dp(54), dp(8), 0, 0);
+        EditText input = editorField("Your name", store.ownerName());
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        ilp.setMargins(0, 0, dp(8), 0);
+        input.setLayoutParams(ilp);
+        input.setContentDescription("Your name, shown to your agents");
+        editRow.addView(input);
+        Button save = editorButton("Save", true, v -> {
+            boolean saved = store.setOwnerName(
+                input.getText().toString());
+            input.setText(store.ownerName());
+            input.setSelection(input.getText().length());
+            TopToast.show(this, saved
+                ? "Saved \u2014 agents will see \""
+                    + store.ownerName() + "\""
+                : "Could not save \u2014 agents still see \""
+                    + store.ownerName() + "\"",
+                false);
+        });
+        save.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT));
+        editRow.addView(save);
+        wrap.addView(editRow);
+        return wrap;
+    }
+
+    // ---------- v29: check for updates (manual, GitHub releases) ----------
+
+    private void setUpdateDetail(String text) {
+        if (updateDetailView != null) updateDetailView.setText(text);
+    }
+
+    private void checkForUpdates() {
+        if (updateChecking) return;
+        updateChecking = true;
+        if (updateRowView != null) updateRowView.setAlpha(0.6f);
+        setUpdateDetail("Checking GitHub for the latest public release\u2026");
+        UpdateCheck.check(this, result -> {
+            updateChecking = false;
+            if (updateRowView != null) updateRowView.setAlpha(1f);
+            if (isFinishing() || isDestroyed()) return;
+            String current = UpdateCheck.currentVersion(this);
+            String when = new SimpleDateFormat("h:mm a", Locale.US)
+                .format(new Date());
+            switch (result.kind) {
+                case UP_TO_DATE:
+                case AHEAD:
+                    // result.message is state-precise (equal vs
+                    // ahead/dev build); never reword it here into
+                    // a blanket "latest version (installed)".
+                    setUpdateDetail(result.message
+                        + " \u2022 checked " + when
+                        + ". Tap to check again.");
+                    TopToast.show(this, result.message,
+                        result.kind == UpdateCheck.Kind.AHEAD);
+                    break;
+                case UPDATE_AVAILABLE:
+                    setUpdateDetail("Update available: v"
+                        + result.release.version
+                        + " (installed v" + current + ")"
+                        + " \u2022 checked " + when + ".");
+                    showUpdateAvailable(result.release);
+                    break;
+                default:
+                    setUpdateDetail(result.message + " Tap to retry.");
+                    new AlertDialog.Builder(this)
+                        .setTitle("Update check failed")
+                        .setMessage(result.message)
+                        .setPositiveButton("Retry",
+                            (d, w) -> checkForUpdates())
+                        .setNegativeButton("Later", null)
+                        .show();
+                    break;
+            }
+        });
+    }
+
+    private void showUpdateAvailable(UpdateCheck.Release rel) {
+        StringBuilder msg = new StringBuilder();
+        msg.append("znode v").append(rel.version)
+            .append(" is available (you have v")
+            .append(UpdateCheck.currentVersion(this)).append(").");
+        if (rel.apkSize > 0) {
+            // Scraped release-page sizes are rounded; say so.
+            msg.append(rel.apkSizeExact
+                    ? "\nDownload size: " : "\nDownload size: about ")
+                .append(Downloads.formatSize(rel.apkSize)).append(".");
+        }
+        String notes = UpdateCheck.notesExcerpt(rel.notes, 600);
+        if (!notes.isEmpty()) msg.append("\n\n").append(notes);
+        msg.append("\n\nThe APK downloads inside znode (watch the "
+            + "bubble), then Android asks before installing. "
+            + "Your logins and teams stay.");
+        new AlertDialog.Builder(this)
+            .setTitle("Update available")
+            .setMessage(msg.toString())
+            .setPositiveButton("Download & install",
+                (d, w) -> startUpdateDownload(rel))
+            .setNegativeButton("Later", null)
+            .show();
+    }
+
+    private void startUpdateDownload(UpdateCheck.Release rel) {
+        // Existing engine: bubble animation + Downloads entry.
+        // No cookies: public GitHub asset, main process.
+        // An approximate (scraped, rounded) size must not go to the
+        // Downloads engine as the expected total: with no
+        // Content-Length it would fail a good download as
+        // "incomplete". -1 = unknown; the engine adopts the real
+        // Content-Length when the server sends one.
+        Downloads.Entry e = Downloads.startHttp(this, 0, rel.apkUrl,
+            "znode/" + UpdateCheck.currentVersion(this), null,
+            "application/vnd.android.package-archive",
+            rel.apkSizeExact ? rel.apkSize : -1, rel.apkName, false);
+        updateWatchId = e.id;
+        if (downloadBubble != null) downloadBubble.poke("update-start");
+        setUpdateDetail("Downloading znode v" + rel.version
+            + "… watch the bubble, or open Downloads.");
+        Diagnostics.log("update-download start version=" + rel.version
+            + " size=" + rel.apkSize
+            + " sizeExact=" + rel.apkSizeExact);
+        watchUpdateDownload(rel);
+    }
+
+    /** Poll the download entry; prompt install only on verified done. */
+    private void watchUpdateDownload(UpdateCheck.Release rel) {
+        downloadsHandler.postDelayed(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            Downloads.Entry e = Downloads.get(this, updateWatchId);
+            if (e == null) return;
+            if ("downloading".equals(e.status)) {
+                watchUpdateDownload(rel);
+                return;
+            }
+            updateWatchId = "";
+            if ("done".equals(e.status)) {
+                // Strict equality only for exact (API) sizes; a
+                // rounded scraped size would false-fail good APKs.
+                if (rel.apkSizeExact && rel.apkSize > 0
+                        && e.downloaded != rel.apkSize) {
+                    Diagnostics.log("update-download size-mismatch got="
+                        + e.downloaded + " want=" + rel.apkSize);
+                    setUpdateDetail("Downloaded file size did not match "
+                        + "the release. Not installing — tap to retry.");
+                    new AlertDialog.Builder(this)
+                        .setTitle("Download did not verify")
+                        .setMessage("The downloaded APK is "
+                            + Downloads.formatSize(e.downloaded)
+                            + " but the release says "
+                            + Downloads.formatSize(rel.apkSize)
+                            + ". It was kept in Downloads but will not "
+                            + "be installed. Try checking again.")
+                        .setPositiveButton("Check again",
+                            (d, w) -> checkForUpdates())
+                        .setNegativeButton("Later", null)
+                        .show();
+                    return;
+                }
+                Diagnostics.log("update-download done version="
+                    + rel.version + " size=" + e.downloaded);
+                setUpdateDetail("znode v" + rel.version
+                    + " downloaded. Tap Install, or find it in Downloads.");
+                new AlertDialog.Builder(this)
+                    .setTitle("Update downloaded")
+                    .setMessage("znode v" + rel.version
+                        + " downloaded. Android will check it and ask "
+                        + "before installing; install over the current "
+                        + "app (do not uninstall) to keep your logins "
+                        + "and teams.")
+                    .setPositiveButton("Install now",
+                        (d, w) -> Downloads.openEntry(this, e))
+                    .setNegativeButton("Later", null)
+                    .show();
+            } else {
+                Diagnostics.log("update-download " + e.status
+                    + " version=" + rel.version);
+                setUpdateDetail("Update download " + e.status
+                    + (e.error.isEmpty() ? "" : ": " + e.error)
+                    + ". Tap to check again.");
+                TopToast.show(this, "Update download " + e.status, true);
+            }
+        }, 700);
+    }
 
     private View buildUsageToggleRow() {
         LinearLayout row = new LinearLayout(this);
@@ -2608,7 +2917,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             }
             probeStatusView.setText(best == null
                 ? "No probe run yet. Tap \"Probe: team session\" above, "
-                    + "pick javri first, and watch the checklist in the slot."
+                    + "pick an agent, and watch the checklist in the slot."
                 : ProbeStore.checklistText(best));
         } catch (Throwable e) {
             probeStatusView.setText("(probe status unavailable)");

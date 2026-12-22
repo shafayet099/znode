@@ -28,23 +28,60 @@ public final class TeamLinkStore {
         return new File(d, "links.json");
     }
 
+    /** Null = file exists but is unreadable/corrupt. Callers that
+     *  mutate must refuse to overwrite it with a partial list
+     *  (v30, same rule Downloads metadata got in v27). */
     private static JSONObject load(Context ctx) {
         try {
-            String t = TeamStore.readFile(file(ctx));
-            if (t != null && !t.trim().isEmpty()) return new JSONObject(t);
+            File f = file(ctx);
+            if (!f.exists() || f.length() == 0) return new JSONObject();
+            String t = TeamStore.readFile(f);
+            if (t == null || t.trim().isEmpty()) return null;
+            return new JSONObject(t);
         } catch (Throwable ignored) { }
-        return new JSONObject();
+        return null;
     }
 
-    private static synchronized void save(Context ctx, JSONObject root) {
-        TeamStore.writeFile(file(ctx), root.toString());
+    private interface Mutator {
+        void apply(JSONArray kept) throws Exception;
+    }
+
+    /** v30: load-modify-save under a cross-process file lock (same
+     *  pattern as Downloads/UsageStore). Two slot processes linking
+     *  at once used to race and silently drop one link. */
+    private static synchronized void mutate(Context ctx, Mutator m) {
+        File lockFile = new File(file(ctx).getParentFile(), "links.lock");
+        try (java.io.FileOutputStream fos =
+                 new java.io.FileOutputStream(lockFile, true);
+             java.nio.channels.FileChannel ch = fos.getChannel();
+             java.nio.channels.FileLock lock = ch.lock()) {
+            JSONObject root = load(ctx);
+            if (root == null) {
+                Diagnostics.log("team links unreadable; mutation skipped");
+                return;
+            }
+            JSONArray kept = new JSONArray();
+            JSONArray a = root.optJSONArray("links");
+            if (a != null) {
+                for (int i = 0; i < a.length(); i++) {
+                    JSONObject l = a.optJSONObject(i);
+                    if (l != null) kept.put(l);
+                }
+            }
+            m.apply(kept);
+            root.put("links", kept);
+            TeamStore.writeFile(file(ctx), root.toString());
+        } catch (Throwable t) {
+            Diagnostics.log("team links mutate failed: " + t);
+        }
     }
 
     /** Link for team+slot, or null. Falls back to a probe-created
      *  session whose probe name matches the team name (adopted). */
     public static JSONObject get(Context ctx, String teamId, int slot,
                                  String teamName) {
-        JSONArray a = load(ctx).optJSONArray("links");
+        JSONObject root = load(ctx);
+        JSONArray a = root == null ? null : root.optJSONArray("links");
         if (a != null) {
             for (int i = 0; i < a.length(); i++) {
                 JSONObject l = a.optJSONObject(i);
@@ -78,42 +115,59 @@ public final class TeamLinkStore {
         return null;
     }
 
-    public static synchronized void put(Context ctx, JSONObject link) {
-        try {
-            JSONObject root = load(ctx);
-            JSONArray a = root.optJSONArray("links");
-            if (a == null) a = new JSONArray();
-            JSONArray kept = new JSONArray();
-            for (int i = 0; i < a.length(); i++) {
-                JSONObject l = a.optJSONObject(i);
-                if (l == null) continue;
-                if (link.optString("teamId").equals(l.optString("teamId"))
-                        && link.optInt("slot") == l.optInt("slot")) continue;
-                kept.put(l);
-            }
-            kept.put(link);
-            root.put("links", kept);
-            save(ctx, root);
-        } catch (Throwable ignored) { }
-    }
-
-    public static synchronized void remove(Context ctx, String teamId, int slot) {
-        try {
-            JSONObject root = load(ctx);
-            JSONArray a = root.optJSONArray("links");
-            JSONArray kept = new JSONArray();
-            if (a != null) {
-                for (int i = 0; i < a.length(); i++) {
-                    JSONObject l = a.optJSONObject(i);
-                    if (l == null) continue;
-                    if (teamId != null && teamId.equals(l.optString("teamId"))
-                            && l.optInt("slot") == slot) continue;
-                    kept.put(l);
+    public static void put(Context ctx, JSONObject link) {
+        mutate(ctx, kept -> {
+            for (int i = kept.length() - 1; i >= 0; i--) {
+                JSONObject l = kept.optJSONObject(i);
+                if (l != null
+                        && link.optString("teamId")
+                            .equals(l.optString("teamId"))
+                        && link.optInt("slot") == l.optInt("slot")) {
+                    kept.remove(i);
                 }
             }
-            root.put("links", kept);
-            save(ctx, root);
-        } catch (Throwable ignored) { }
+            kept.put(link);
+        });
+    }
+
+    public static void remove(Context ctx, String teamId, int slot) {
+        mutate(ctx, kept -> {
+            for (int i = kept.length() - 1; i >= 0; i--) {
+                JSONObject l = kept.optJSONObject(i);
+                if (l != null && teamId != null
+                        && teamId.equals(l.optString("teamId"))
+                        && l.optInt("slot") == slot) {
+                    kept.remove(i);
+                }
+            }
+        });
+    }
+
+    /** v30: team deleted — drop all of its links. */
+    public static void removeTeam(Context ctx, String teamId) {
+        if (teamId == null) return;
+        mutate(ctx, kept -> {
+            for (int i = kept.length() - 1; i >= 0; i--) {
+                JSONObject l = kept.optJSONObject(i);
+                if (l != null && teamId.equals(l.optString("teamId"))) {
+                    kept.remove(i);
+                }
+            }
+        });
+    }
+
+    /** v30: slot reset — drop every link that pointed into the
+     *  wiped login, so team messages cannot land in a different
+     *  account that later logs into this slot. */
+    public static void removeSlot(Context ctx, int slot) {
+        mutate(ctx, kept -> {
+            for (int i = kept.length() - 1; i >= 0; i--) {
+                JSONObject l = kept.optJSONObject(i);
+                if (l != null && l.optInt("slot") == slot) {
+                    kept.remove(i);
+                }
+            }
+        });
     }
 
     public static void setCharterSent(Context ctx, String teamId, int slot,

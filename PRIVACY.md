@@ -8,6 +8,10 @@
 - **Diagnostics** are local. The built-in log is designed to exclude chat
   content, URLs, and tokens, and is only shared if you copy/share it yourself.
 - **Downloads** you start are saved to `Downloads/znode` on your device.
+- **Update check** is manual only: tapping About → "Check for updates"
+  contacts GitHub to read the latest public release. No slot cookies or
+  account data are sent, and nothing is downloaded or installed without
+  your confirmation.
 - Muse itself is provided by Meta; your use of muse.ai inside znode is
   subject to Meta's own terms and privacy policy.
 

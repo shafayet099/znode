@@ -96,8 +96,10 @@ public class TeamPage {
     private int typingDots = 1;
     private boolean typingAnimating = false;
 
+    // v30: unicode letters + hyphen so Bangla / hyphenated agent
+    // names get @-autocomplete too (was ASCII-only).
     private static final Pattern MENTION_TAIL =
-        Pattern.compile("(?:^|\\s)@([A-Za-z0-9_]*)$");
+        Pattern.compile("(?:^|\\s)@([\\p{L}\\p{N}_-]*)$");
 
     public TeamPage(Activity act, SlotStore store, TeamStore team, Host host) {
         this.act = act;
@@ -145,6 +147,25 @@ public class TeamPage {
 
     private boolean isMember(int slot) {
         return team.membersOf(teamId).contains(slot) && store.isNamedAgent(slot);
+    }
+
+    /** v30: same account in two slots (or same manual name) made
+     *  identical chips/labels; disambiguate duplicates by slot. */
+    private String memberLabel(int slot) {
+        String name = store.name(slot);
+        for (int s : namedMembers()) {
+            if (s != slot && name.equalsIgnoreCase(store.name(s))) {
+                return name + " (slot " + slot + ")";
+            }
+        }
+        return name;
+    }
+
+    /** Title that never invents a ghost team after the last team
+     *  is deleted (teamName() falls back to "Team Room"). */
+    private String displayTeamName() {
+        return team.teamById(teamId) == null
+            ? "No team yet" : team.teamName(teamId);
     }
 
     private boolean isRecent(int slot) {
@@ -267,7 +288,7 @@ public class TeamPage {
         col.setBackgroundColor(Theme.SURFACE);
         col.setPadding(dp(10), dp(6), dp(10), dp(9));
 
-        // Typing bar: "javri is thinking…" + small cancel.
+        // Typing bar: "agent is thinking…" + small cancel.
         typingBar = new LinearLayout(act);
         typingBar.setOrientation(LinearLayout.HORIZONTAL);
         typingBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -284,11 +305,16 @@ public class TeamPage {
         typingBar.addView(cancel);
         col.addView(typingBar);
 
-        // @-autocomplete row (while typing @name).
+        // @-autocomplete row (while typing @name). v30: horizontally
+        // scrollable — 6 member chips overflowed small screens.
+        HorizontalScrollView autoScroll = new HorizontalScrollView(act);
+        autoScroll.setHorizontalScrollBarEnabled(false);
         autoRow = new LinearLayout(act);
         autoRow.setOrientation(LinearLayout.HORIZONTAL);
-        autoRow.setVisibility(View.GONE);
-        col.addView(autoRow);
+        autoScroll.addView(autoRow);
+        autoScroll.setVisibility(View.GONE);
+        autoRow.setTag(autoScroll);
+        col.addView(autoScroll);
 
         // Member chips: only in @Mention mode (no clutter otherwise).
         HorizontalScrollView hscroll = new HorizontalScrollView(act);
@@ -373,15 +399,19 @@ public class TeamPage {
         if (sendButton == null || composer == null) return;
         boolean hasText = composer.getText().toString().trim().length() > 0;
         boolean jobRunning = team.pendingJob() != null;
-        boolean enabled = hasText && !jobRunning;
+        // v30: keep the button tappable while a job runs (possibly
+        // in another team) so the tap explains itself via toast
+        // instead of a silently greyed-out send.
+        boolean enabled = hasText;
+        boolean lit = hasText && !jobRunning;
         GradientDrawable sbg = new GradientDrawable();
         sbg.setShape(GradientDrawable.OVAL);
-        sbg.setColor(enabled ? Theme.ACCENT_SOFT : Theme.INPUT);
-        if (!enabled) sbg.setStroke(dp(1), Theme.BORDER);
+        sbg.setColor(lit ? Theme.ACCENT_SOFT : Theme.INPUT);
+        if (!lit) sbg.setStroke(dp(1), Theme.BORDER);
         sendButton.setBackground(MainActivity.ripple(sbg));
         View sIcon = sendButton.findViewWithTag("icon");
         if (sIcon instanceof ImageView) Icons.tint((ImageView) sIcon,
-            enabled ? Color.WHITE : Theme.MUTED);
+            lit ? Color.WHITE : Theme.MUTED);
         sendButton.setEnabled(enabled);
     }
 
@@ -544,7 +574,7 @@ public class TeamPage {
             texts.addView(text(store.name(slot), 15, true, Color.WHITE));
             String role = store.role(slot).trim();
             long opened = store.lastOpened(slot);
-            String status = isRecent(slot) ? "online"
+            String status = isRecent(slot) ? "opened recently"
                 : opened > 0 ? "last opened " + DateUtils.getRelativeTimeSpanString(
                     opened, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
                 : "not opened yet";
@@ -564,9 +594,15 @@ public class TeamPage {
                 return true;
             });
             col.addView(row);
+            // v30: three buttons overflowed small screens / large
+            // font scale; scroll horizontally instead of clipping.
+            HorizontalScrollView linkScroll =
+                new HorizontalScrollView(act);
+            linkScroll.setHorizontalScrollBarEnabled(false);
             LinearLayout linkRow = new LinearLayout(act);
             linkRow.setOrientation(LinearLayout.HORIZONTAL);
             linkRow.setPadding(dp(54), 0, dp(6), dp(8));
+            linkScroll.addView(linkRow);
             if (link != null) {
                 final String linkUrl = link.optString("url");
                 Button open = smallButton("Open session");
@@ -614,7 +650,7 @@ public class TeamPage {
                     .setNegativeButton("Later", null).show());
                 linkRow.addView(how);
             }
-            col.addView(linkRow);
+            col.addView(linkScroll);
         }
         if (memberCount() == 0) {
             col.addView(text("No members yet — edit members to add agents.",
@@ -680,7 +716,7 @@ public class TeamPage {
             if (first != null) teamId = first.optString("id", teamId);
         }
         loadDraftIfNeeded();
-        if (titleView != null) titleView.setText(team.teamName(teamId));
+        if (titleView != null) titleView.setText(displayTeamName());
         if (headerAvatars != null) {
             headerAvatars.removeAllViews();
             FrameLayout stack = stackedAvatars(40, 15);
@@ -689,7 +725,9 @@ public class TeamPage {
             headerAvatars.addView(stack);
         }
         if (composer != null) {
-            composer.setHint("Message " + team.teamName(teamId) + "…");
+            composer.setHint(team.teamById(teamId) == null
+                ? "Create a team first…"
+                : "Message " + team.teamName(teamId) + "…");
         }
         refreshSubtitle();
         refreshTasksBar();
@@ -773,10 +811,10 @@ public class TeamPage {
 
     private void showModeSheet() {
         String[][] options = {
-            {"ask", "Ask team", "Every member replies, one by one."},
-            {"relay", "Relay", "Members reply in order, each building on "
+            {"ask", "Ask team", "Asks every member, one by one."},
+            {"relay", "Relay", "Asks members in order, each shown "
                 + "the previous replies."},
-            {"mention", "@Mention", "Only the member you pick replies. "
+            {"mention", "@Mention", "Only the member you pick is asked. "
                 + "Tip: type @ in the message too."},
         };
         LinearLayout col = new LinearLayout(act);
@@ -828,6 +866,12 @@ public class TeamPage {
 
     private void refreshMentionChips() {
         if (mentionRow == null) return;
+        // v30: mention target removed from the team (edit members
+        // mid-session) — fall back to the first member instead of
+        // a stale slot no chip shows as selected.
+        if (!isMember(mentionTarget) && !namedMembers().isEmpty()) {
+            mentionTarget = namedMembers().get(0);
+        }
         mentionRow.removeAllViews();
         for (int s : namedMembers()) {
             final int slot = s;
@@ -851,7 +895,7 @@ public class TeamPage {
                 store.color(slot), isRecent(slot));
             avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(30), dp(30)));
             chip.addView(avatar);
-            TextView name = text("@" + store.name(slot), 13, on,
+            TextView name = text("@" + memberLabel(slot), 13, on,
                 on ? Color.WHITE : Theme.MUTED);
             name.setMaxLines(1);
             name.setPadding(dp(7), 0, 0, 0);
@@ -874,6 +918,16 @@ public class TeamPage {
         }
     }
 
+    private void setAutoVisible(boolean visible) {
+        if (autoRow == null) return;
+        autoRow.setVisibility(visible ? View.VISIBLE : View.GONE);
+        Object wrap = autoRow.getTag();
+        if (wrap instanceof View) {
+            ((View) wrap).setVisibility(
+                visible ? View.VISIBLE : View.GONE);
+        }
+    }
+
     private void refreshAutocomplete() {
         if (autoRow == null || composer == null) return;
         autoRow.removeAllViews();
@@ -882,7 +936,7 @@ public class TeamPage {
         if (cursor < 0) cursor = textNow.length();
         Matcher m = MENTION_TAIL.matcher(textNow.substring(0, cursor));
         if (!m.find()) {
-            autoRow.setVisibility(View.GONE);
+            setAutoVisible(false);
             return;
         }
         String partial = m.group(1).toLowerCase(Locale.ROOT);
@@ -911,7 +965,8 @@ public class TeamPage {
                 store.color(slot), isRecent(slot));
             avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(28), dp(28)));
             chip.addView(avatar);
-            TextView label = text("@" + name, 13, true, Color.WHITE);
+            TextView label = text("@" + memberLabel(slot), 13, true,
+                Color.WHITE);
             label.setPadding(dp(7), 0, 0, 0);
             chip.addView(label);
             chip.setOnClickListener(v -> {
@@ -936,7 +991,7 @@ public class TeamPage {
             autoRow.addView(chip);
             shown++;
         }
-        autoRow.setVisibility(shown > 0 ? View.VISIBLE : View.GONE);
+        setAutoVisible(shown > 0);
     }
 
     // ---------- Timeline (chat bubbles) ----------
@@ -1034,7 +1089,7 @@ public class TeamPage {
         logo.setLayoutParams(new LinearLayout.LayoutParams(dp(72), dp(72)));
         col.addView(logo);
 
-        TextView title = text(team.teamName(teamId), 18, true, Color.WHITE);
+        TextView title = text(displayTeamName(), 18, true, Color.WHITE);
         title.setGravity(Gravity.CENTER);
         title.setPadding(0, dp(14), 0, 0);
         col.addView(title);
@@ -1205,8 +1260,12 @@ public class TeamPage {
             JSONArray queue = job.optJSONArray("queue");
             int total = queue == null ? 0 : queue.length();
             int done = job.optInt("index", 0);
-            if (done <= 0) return "✓ sent";
-            return "✓✓ " + done + "/" + total + " replied";
+            // v31: index counts finished turns, including failed/
+            // skipped ones \u2014 it is not a reply count, and the
+            // first turn may still be setting up, not sent yet.
+            if (done <= 0) return "\u2713 sending\u2026";
+            return "\u2713\u2713 " + done + "/" + total
+                + " turns finished";
         }
         // Replies after my message = delivered + answered.
         JSONArray timeline = team.timeline(teamId);
@@ -1399,7 +1458,11 @@ public class TeamPage {
         titles.setLayoutParams(new LinearLayout.LayoutParams(0,
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         titles.addView(text(t.optString("title", "Task"), 15, true, Color.WHITE));
-        titles.addView(text("Owner: " + store.name(owner), 12, false, Theme.MUTED));
+        // v30: owner removed/reset since the task was created.
+        titles.addView(text("Owner: " + store.name(owner)
+            + (isMember(owner) ? ""
+                : " (no longer in this team — reassign via More)"),
+            12, false, Theme.MUTED));
         head.addView(titles);
         TextView pillView = text(statusLabel(status), 11, true,
             "todo".equals(status) ? Theme.MUTED : Color.WHITE);
@@ -1484,7 +1547,8 @@ public class TeamPage {
         List<String> labels = new ArrayList<>();
         for (int s : slots) {
             String role = store.role(s).trim();
-            labels.add(store.name(s) + (role.isEmpty() ? "" : " • " + role));
+            labels.add(memberLabel(s)
+                + (role.isEmpty() ? "" : " • " + role));
         }
         if (slots.isEmpty()) {
             TopToast.show(act, "No members in this team yet — tap the "
@@ -1499,6 +1563,13 @@ public class TeamPage {
     }
 
     private void newTaskDialog() {
+        // v30: check before typing — previously the dialog closed,
+        // the typed task was lost, and only then "no members".
+        if (namedMembers().isEmpty()) {
+            TopToast.show(act, "No members in this team yet — tap the "
+                + "header to add agents first.", true);
+            return;
+        }
         LinearLayout col = new LinearLayout(act);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(20), dp(8), dp(20), 0);
@@ -1569,7 +1640,7 @@ public class TeamPage {
 
     private Integer mentionedSlot(String textNow) {
         // v27 audit: match longest known member name after @ with a
-        // word boundary before it (mail@javri must not hijack Ask;
+        // word boundary before it (mail@name must not hijack Ask;
         // names with spaces/hyphens/Bangla must work).
         String lower = textNow.toLowerCase(java.util.Locale.ROOT);
         Integer best = null;
@@ -1606,11 +1677,13 @@ public class TeamPage {
         if (t == null) return;
         int owner = t.optInt("owner", 0);
         if (!isMember(owner)) {
-            TopToast.show(act, "Task owner is no longer a connected "
-                + "member of this team.", true);
+            TopToast.show(act, "Task owner is no longer a member "
+                + "of this team with an agent set up.", true);
             return;
         }
-        String text = "📌 Task dedicated to you by Shafayat: "
+        String ownerName = store.ownerName();
+        String text = "📌 Task dedicated to you by "
+            + (ownerName.isEmpty() ? "the team owner" : ownerName) + ": "
             + t.optString("title")
             + (t.optString("details").isEmpty() ? "" : "\n" + t.optString("details"))
             + "\nPlease do this task (or report your plan/progress) and reply "
@@ -1669,7 +1742,7 @@ public class TeamPage {
         if (!team.membersOf(jobTeam).contains(slot)
                 || !store.isNamedAgent(slot)) {
             team.addTimeline(jobTeam, -1, "⚠️ Skipped slot " + slot
-                + ": no longer a connected member of this team.");
+                + ": no longer a member of this team with an agent set up.");
             jobNext(job, "");
             return;
         }
@@ -1744,18 +1817,26 @@ public class TeamPage {
                 .append(store.name(slot));
             String role = store.role(slot).trim();
             if (!role.isEmpty()) sb.append(" (").append(role).append(")");
-            sb.append(". Your teammates: ");
-            boolean first = true;
+            // v30: 1-member team read "Your teammates: . The team
+            // owner..." — say so plainly instead.
+            StringBuilder mates = new StringBuilder();
             for (int s : team.membersOf(jobTeam)) {
                 if (s == slot || !store.isNamedAgent(s)) continue;
-                if (!first) sb.append(", ");
-                sb.append(store.name(s));
+                if (mates.length() > 0) mates.append(", ");
+                mates.append(store.name(s));
                 String r = store.role(s).trim();
-                if (!r.isEmpty()) sb.append(" (").append(r).append(")");
-                first = false;
+                if (!r.isEmpty()) mates.append(" (").append(r).append(")");
             }
-            sb.append(". Shafayat talks to this team in its own room; "
-                + "messages from teammates are relayed by the app. Reply as "
+            if (mates.length() == 0) {
+                sb.append(". You are currently the only member");
+            } else {
+                sb.append(". Your teammates: ").append(mates);
+            }
+            String owner = store.ownerName();
+            sb.append(owner.isEmpty()
+                ? ". The team owner talks to this team in its own room; "
+                : ". " + owner + " talks to this team in its own room; ");
+            sb.append("messages from teammates are relayed by the app. Reply as "
                 + "yourself, keep it focused and useful.\n\n");
             // Intro marked sent only after a successful reply
             // (see onResumeCheck).
@@ -1764,7 +1845,8 @@ public class TeamPage {
         if ("relay".equals(job.optString("mode")) && !relay.isEmpty()) {
             sb.append("Teammates already replied:\n").append(relay).append("\n");
         }
-        sb.append("Shafayat says: ").append(job.optString("userText"));
+        sb.append(store.ownerLabel()).append(" says: ")
+            .append(job.optString("userText"));
         if ("relay".equals(job.optString("mode"))) {
             sb.append("\nBuild on your teammates' replies; don't repeat them.");
         }
@@ -1899,7 +1981,10 @@ public class TeamPage {
             }
             String jobTeam = job.optString("teamId", teamId);
             team.setPendingJob(null);
-            team.addTimeline(jobTeam, -1, "Team job cancelled by Shafayat.");
+            String owner = store.ownerName();
+            team.addTimeline(jobTeam, -1, owner.isEmpty()
+                ? "Team job cancelled."
+                : "Team job cancelled by " + owner + ".");
         }
         refreshAll();
         host.onTeamDataChanged();

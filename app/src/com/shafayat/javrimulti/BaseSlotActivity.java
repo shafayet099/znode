@@ -78,6 +78,7 @@ public abstract class BaseSlotActivity extends Activity {
     private String defaultUa;
     private ValueCallback<Uri[]> fileCallback;
     private boolean destroyed = false;
+    private boolean googleHintShown = false;
     private volatile long lastTouchAt = 0L;
     // v19 blob downloads: entryId -> {blobUrl,name,mime,altUrl}
     private final java.util.Map<String, String[]> blobDownloads =
@@ -574,6 +575,7 @@ public abstract class BaseSlotActivity extends Activity {
     }
 
     private void confirmReset() {
+        if (busyGuard()) return;
         new android.app.AlertDialog.Builder(this)
             .setTitle("Reset " + myName() + "?")
             .setMessage("This wipes this slot's Muse login, cookies and site data. "
@@ -585,18 +587,28 @@ public abstract class BaseSlotActivity extends Activity {
 
     // ---------- Navigation ----------
 
-    private void goHome() {
+    /** v30: one guard for every action that would strand or
+     *  hijack a running automation. Home/switch/back already had
+     *  it; Downloads, profile Edit, menu Close/Reset/usage/link
+     *  did not — tapping them mid-round silently cancelled the
+     *  team message or navigated the page away under the probe. */
+    private boolean busyGuard() {
         if (probeActive) {
             TopToast.show(this, "Probe in progress for " + myName()
                 + " — cancel it from the checklist first.", true);
             showProbeOverlay();
-            return;
+            return true;
         }
         if (teamActive) {
             TopToast.show(this, "Team message in progress for " + myName()
                 + " — wait for the reply or cancel from the Team tab.", true);
-            return;
+            return true;
         }
+        return false;
+    }
+
+    private void goHome() {
+        if (busyGuard()) return;
         Intent i = new Intent(this, MainActivity.class);
         i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         startActivity(i);
@@ -605,6 +617,7 @@ public abstract class BaseSlotActivity extends Activity {
     }
 
     private void openDownloads() {
+        if (busyGuard()) return;
         Intent i = new Intent(this, MainActivity.class);
         i.putExtra("openTab", "downloads");
         i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -614,17 +627,7 @@ public abstract class BaseSlotActivity extends Activity {
     }
 
     private void switchToSlot(int target) {
-        if (probeActive) {
-            TopToast.show(this, "Probe in progress for " + myName()
-                + " — cancel it from the checklist first.", true);
-            showProbeOverlay();
-            return;
-        }
-        if (teamActive) {
-            TopToast.show(this, "Team message in progress for " + myName()
-                + " — wait for the reply or cancel from the Team tab.", true);
-            return;
-        }
+        if (busyGuard()) return;
         Intent i = new Intent(this, SlotStore.slotClass(target));
         i.putExtra("slot", target);
         i.putExtra("names", slotNames);
@@ -659,7 +662,7 @@ public abstract class BaseSlotActivity extends Activity {
                 .setMessage(myName() + " is working on a team message. "
                     + "Cancel it and go back to the Team Room?")
                 .setPositiveButton("Cancel message", (d, w) ->
-                    finishTeam("failed", "", "Cancelled by Shafayat."))
+                    finishTeam("failed", "", cancelledByOwner()))
                 .setNegativeButton("Keep waiting", null)
                 .show();
             return;
@@ -746,6 +749,24 @@ public abstract class BaseSlotActivity extends Activity {
                 saveRestorePoint(url);
                 CookieManager.getInstance().flush();
                 injectDownloadHook();
+                // v30 login guidance: Google blocks sign-in inside
+                // embedded WebViews ("disallowed_useragent"), which
+                // stranded fresh testers on an unexplained error
+                // page. Name the working path: email + code.
+                if (url != null && url.contains("accounts.google.com")) {
+                    if (!googleHintShown) {
+                        googleHintShown = true;
+                        TopToast.show(BaseSlotActivity.this,
+                            "Google sign-in is blocked inside apps like "
+                            + "znode. Press Back and log in with "
+                            + "email + code instead — that works here.",
+                            true);
+                        Diagnostics.log("login google-blocked hint slot"
+                            + slotNumber());
+                    }
+                } else if (url != null && isMuseUrl(url)) {
+                    googleHintShown = false;
+                }
                 if (url != null && isMuseUrl(url)) {
                     // Identity (avatar+name) may render late: retry a few times.
                     handler.postDelayed(() -> grabIdentityFromPage(), 2000);
@@ -1219,7 +1240,7 @@ public abstract class BaseSlotActivity extends Activity {
     }
 
     private void toggleUa() {
-        if (web == null) return;
+        if (web == null || busyGuard()) return;
         desktopUa = !desktopUa;
         web.getSettings().setUserAgentString(desktopUa ? DESKTOP_UA : defaultUa);
         web.reload();
@@ -1229,8 +1250,33 @@ public abstract class BaseSlotActivity extends Activity {
     }
 
     private void resetSlotData() {
-        try { new SlotStore(this).clearLastSessionUrl(slotNumber()); }
+        if (busyGuard()) return;
+        String oldName = myName();
+        // v30: reset used to wipe only cookies/site data. The
+        // fetched identity, avatar, team links, usage and probe
+        // link survived, so home kept showing the wiped agent as
+        // connected and teams kept sending into this slot — into
+        // a logged-out page, or worse, a different account that
+        // logged in next. Clear all of it; cancel this slot's
+        // in-flight downloads too.
+        try {
+            for (Downloads.Entry e : Downloads.list(this)) {
+                if (e.slot == slotNumber()
+                        && "downloading".equals(e.status)) {
+                    Downloads.requestCancel(this, e.id);
+                }
+            }
+        } catch (Throwable ignored) { }
+        try { new SlotStore(this).clearSlotFiles(slotNumber()); }
         catch (Throwable ignored) { }
+        try { TeamLinkStore.removeSlot(this, slotNumber()); }
+        catch (Throwable ignored) { }
+        try { UsageStore.clearSlot(this, slotNumber()); }
+        catch (Throwable ignored) { }
+        try {
+            ProbeStore.linkFile(this, slotNumber()).delete();
+            ProbeStore.requestFile(this, slotNumber()).delete();
+        } catch (Throwable ignored) { }
         try {
             CookieManager.getInstance().removeAllCookies(null);
             CookieManager.getInstance().flush();
@@ -1241,11 +1287,49 @@ public abstract class BaseSlotActivity extends Activity {
                 web.clearFormData();
             }
         } catch (Exception ignored) { }
-        TopToast.show(this, myName() + " reset. Log in again in this slot.", true);
-        handler.postDelayed(this::closeSlotProcess, 1500);
+        Diagnostics.log("slot reset slot" + slotNumber()
+            + " identity/links/usage cleared");
+        TopToast.show(this, oldName + " reset. Log in again in this slot.", true);
+        handler.postDelayed(() -> closeSlotProcess(true), 1500);
     }
 
-    private void closeSlotProcess() {
+    private void closeSlotProcess() { closeSlotProcess(false); }
+
+    private void closeSlotProcess(boolean force) {
+        if (!force) {
+            if (busyGuard()) return;
+            if (usageNavActive) {
+                TopToast.show(this, "Still looking for weekly usage — "
+                    + "wait a few seconds, then close.", true);
+                return;
+            }
+            // v30: closing kills this process; an in-flight
+            // download from this slot dies with it. Warn first
+            // (only when UI exists to show the dialog).
+            if (webHolder != null) {
+                boolean downloading = false;
+                try {
+                    for (Downloads.Entry e : Downloads.list(this)) {
+                        if (e.slot == slotNumber()
+                                && "downloading".equals(e.status)) {
+                            downloading = true;
+                            break;
+                        }
+                    }
+                } catch (Throwable ignored) { }
+                if (downloading) {
+                    new android.app.AlertDialog.Builder(this)
+                        .setTitle("Download in progress")
+                        .setMessage("Closing this slot stops its "
+                            + "download. Close anyway?")
+                        .setPositiveButton("Close slot",
+                            (d, w) -> closeSlotProcess(true))
+                        .setNegativeButton("Keep downloading", null)
+                        .show();
+                    return;
+                }
+            }
+        }
         // Free this slot's RAM/process. Login data on disk is untouched.
         try { finishAndRemoveTask(); } catch (Exception ignored) { finish(); }
         handler.postDelayed(() -> Process.killProcess(Process.myPid()), 300);
@@ -1558,6 +1642,9 @@ public abstract class BaseSlotActivity extends Activity {
 
     private void grabIdentityFromPage() {
         if (destroyed || web == null) return;
+        // v30: identity capture (region screenshot / anim fetch)
+        // must not run over a team/probe/usage automation page.
+        if (teamActive || probeActive || usageNavActive) return;
         String url = web.getUrl();
         if (url == null || !isMuseUrl(url)) return;
         long now = System.currentTimeMillis();
@@ -2352,6 +2439,46 @@ public abstract class BaseSlotActivity extends Activity {
 
     private void startTeamFlow() {
         if (teamActive) return;
+        // v30 automation conflicts: a manual probe owns the page;
+        // fail this turn honestly instead of hijacking it. A
+        // usage-nav in flight is cancelled silently (its return
+        // navigation would otherwise yank the page mid-round).
+        if (probeActive) {
+            // Write the failure result directly: finishTeam()
+            // would finish() this activity and kill the probe.
+            try {
+                String jobId = "";
+                String metaText = TeamStore.readFile(new File(teamDir(),
+                    "reqmeta" + slotNumber() + ".json"));
+                if (metaText != null) {
+                    jobId = new JSONObject(metaText)
+                        .optString("jobId", "");
+                }
+                JSONObject res = new JSONObject();
+                res.put("slot", slotNumber());
+                res.put("status", "failed");
+                res.put("reply", "");
+                res.put("reason", "slot was busy with a probe — "
+                    + "resend the team message.");
+                res.put("ts", System.currentTimeMillis());
+                res.put("jobId", jobId);
+                TeamStore.writeFile(new File(teamDir(),
+                    "res" + slotNumber() + ".json"), res.toString());
+                new File(teamDir(), "req" + slotNumber() + ".txt").delete();
+                new File(teamDir(),
+                    "reqmeta" + slotNumber() + ".json").delete();
+            } catch (Throwable ignored) { }
+            Diagnostics.log("team slot" + slotNumber()
+                + " skipped: probe in progress");
+            return;
+        }
+        if (usageNavActive) {
+            usageNavActive = false;
+            usageForceToast = false;
+            usageNavReturnUrl = "";
+            Diagnostics.log("usage-nav slot" + slotNumber()
+                + " cancelled by team job");
+        }
         teamRunFinished = false;
         String msg = TeamStore.readFile(new File(teamDir(), "req" + slotNumber() + ".txt"));
         if (msg == null || msg.trim().isEmpty()) {
@@ -2720,6 +2847,18 @@ public abstract class BaseSlotActivity extends Activity {
         return new File(teamDir(), "cancel" + slotNumber()).exists();
     }
 
+    /** Cancel reason naming the owner only if they set a name
+     *  in About (v28); neutral otherwise. */
+    private String cancelledByOwner() {
+        try {
+            String owner = new SlotStore(this).ownerName();
+            return owner.isEmpty() ? "Cancelled."
+                : "Cancelled by " + owner + ".";
+        } catch (Throwable e) {
+            return "Cancelled.";
+        }
+    }
+
     private boolean teamPollQueued = false;
     private boolean teamRunFinished = false;
 
@@ -2737,7 +2876,7 @@ public abstract class BaseSlotActivity extends Activity {
     private void teamPoll() {
         if (!teamActive || destroyed) return;
         if (teamCancelled()) {
-            finishTeam("failed", "", "Cancelled by Shafayat.");
+            finishTeam("failed", "", cancelledByOwner());
             return;
         }
         if (web == null) {
@@ -3021,7 +3160,7 @@ public abstract class BaseSlotActivity extends Activity {
 
     // ---------- v20 last-session restore + slot profile sheet ----------
 
-    /** Where this slot opens: session Shafayat left (default), else
+    /** Where this slot opens: session the user left (default), else
      *  Muse main chat. Invalid/login URLs fall back to main. */
     private String restoreUrl() {
         try {
@@ -3040,7 +3179,7 @@ public abstract class BaseSlotActivity extends Activity {
     }
 
     /** Save manual navigation only. Probe/team/usage automated
-     *  navigation must never overwrite where Shafayat left off. */
+     *  navigation must never overwrite where the user left off. */
     private void saveRestorePoint(String url) {
         if (destroyed || url == null) return;
         if (probeActive || teamActive || usageNavActive) return;
@@ -3056,6 +3195,7 @@ public abstract class BaseSlotActivity extends Activity {
     }
 
     private void openMainChat() {
+        if (busyGuard()) return;
         hideError();
         if (web == null) return;
         // Explicit choice: main chat becomes the restore point.
@@ -3137,6 +3277,7 @@ public abstract class BaseSlotActivity extends Activity {
                     dialog.dismiss();
                     switch (which) {
                         case 0: {
+                            if (busyGuard()) break;
                             Intent intent = new Intent(this,
                                 MainActivity.class);
                             intent.putExtra("openProfile", slotNumber());
@@ -3191,7 +3332,7 @@ public abstract class BaseSlotActivity extends Activity {
     // (candidates=0; only our own messages matched). Manual Refresh
     // now hunts the settings/subscription surface: scrape -> find a
     // confident settings/profile/usage control -> click (max 2) ->
-    // scrape again -> return to the session Shafayat was in. Auto
+    // scrape again -> return to the session the user was in. Auto
     // scrape on slot open never navigates.
     private boolean usageNavActive = false;
     private int usageNavStep = 0;
@@ -3203,6 +3344,9 @@ public abstract class BaseSlotActivity extends Activity {
 
     private void scrapeUsage(boolean force) {
         if (destroyed || web == null) return;
+        // v30: auto scrape never runs over team/probe automation
+        // (usage-nav's own forced scrape is the exception).
+        if ((teamActive || probeActive) && !usageNavActive) return;
         String url = web.getUrl();
         if (url == null || !isMuseUrl(url)) {
             if (force && usageAttempts < MAX_USAGE_ATTEMPTS + 1) {
@@ -3567,7 +3711,7 @@ public abstract class BaseSlotActivity extends Activity {
             TopToast.show(this, "Weekly usage not found yet (ring stays --%). "
                 + "Diagnostics now list the settings controls znode saw.", true);
         }
-        // Return to the session Shafayat was in; automated navigation
+        // Return to the session the user was in; automated navigation
         // must not become the restore point.
         String back = usageNavReturnUrl;
         usageNavReturnUrl = "";
@@ -3819,6 +3963,32 @@ public abstract class BaseSlotActivity extends Activity {
 
     private void startProbeFlow() {
         if (probeActive) { showProbeOverlay(); return; }
+        // v30: probe must not hijack a team round / usage-nav.
+        // Write an honest not-started state so About does not sit
+        // on "running" and block reruns for 10 minutes.
+        if (teamActive || usageNavActive) {
+            try {
+                JSONObject req0 = ProbeStore.readJson(
+                    ProbeStore.requestFile(this, slotNumber()));
+                String name0 = req0 == null ? "znodeTest"
+                    : req0.optString("name", "znodeTest");
+                long run0 = req0 == null
+                    ? System.currentTimeMillis()
+                    : req0.optLong("runId", System.currentTimeMillis());
+                JSONObject st = ProbeStore.newState(
+                    slotNumber(), name0, run0);
+                st.put("finished", System.currentTimeMillis());
+                st.put("summary", teamActive
+                    ? "not started: team message in progress"
+                    : "not started: usage check in progress");
+                ProbeStore.writeJson(
+                    ProbeStore.stateFile(this, slotNumber()), st);
+                ProbeStore.requestFile(this, slotNumber()).delete();
+            } catch (Throwable ignored) { }
+            TopToast.show(this, "Slot is busy — probe not started. "
+                + "Rerun it from About when this finishes.", true);
+            return;
+        }
         JSONObject req = ProbeStore.readJson(
             ProbeStore.requestFile(this, slotNumber()));
         if (req == null) {
@@ -3975,8 +4145,10 @@ public abstract class BaseSlotActivity extends Activity {
                 row.setTextColor("ok".equals(status) ? Color.WHITE
                     : "running".equals(status) ? Theme.ACCENT_LIGHT
                     : "failed".equals(status) ? Color.WHITE
+                    : "partial".equals(status) ? Color.WHITE
                     : Theme.MUTED);
-                if ("running".equals(status) || "failed".equals(status)) {
+                if ("running".equals(status) || "failed".equals(status)
+                        || "partial".equals(status)) {
                     row.setTypeface(Typeface.DEFAULT_BOLD);
                 }
                 probeStepsBox.addView(row);
@@ -4960,10 +5132,14 @@ public abstract class BaseSlotActivity extends Activity {
         Diagnostics.log("probe slot" + slotNumber() + " charter reply"
             + " chars=" + reply.length() + " probeOk=" + probeOk
             + " partial=" + partial);
-        probeStep("charter", "ok",
+        // v31: a timeout-collected reply, or one without the
+        // 'probe ok' marker, is partial \u2014 not a clean ok.
+        probeStep("charter",
+            probeOk && !partial ? "ok" : "partial",
             "reply received (" + reply.length() + " chars, 'probe ok' "
             + (probeOk ? "seen" : "not seen")
-            + (partial ? ", after timeout" : "") + ")");
+            + (partial ? ", after timeout \u2014 may be partial" : "")
+            + ")");
         // The session URL may only become concrete after first message;
         // refresh the saved link if it changed to a distinct URL.
         evalJson(probeSnapshotJs(), snap -> {
@@ -5047,7 +5223,21 @@ public abstract class BaseSlotActivity extends Activity {
                         + "; saved link reopened the first session "
                         + "(probe marker present), not the name twin");
                 }
-                finishProbe("all steps done — see checklist");
+                // v31: earlier steps may have failed/been skipped
+                // (e.g. rename) even when collision passes \u2014
+                // only claim all-done when every step is ok.
+                boolean allOk = true;
+                for (String k : ProbeStore.STEP_KEYS) {
+                    if (!"ok".equals(
+                            ProbeStore.stepStatus(probeState, k))) {
+                        allOk = false;
+                        break;
+                    }
+                }
+                finishProbe(allOk
+                    ? "all steps ok \u2014 see checklist"
+                    : "finished with failed/skipped/partial steps "
+                        + "\u2014 see checklist");
             } else if (urlMatch && twinDistinct) {
                 if (!"skipped".equals(current)) {
                     probeStep("collision", "failed",

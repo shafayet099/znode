@@ -2,6 +2,28 @@
 
 Full build-by-build log was kept during development; this is the short version.
 
+- **v31** — precise update-state wording: "behind / on the latest public
+  release / ahead (dev build)" are now three distinct states with dynamic
+  version numbers, so a build newer than the latest public release never
+  claims to *be* that release. Wording audit: installed-version labels are
+  dynamic, "connected/online" claims softened to what the app can actually
+  prove ("agent set up", "opened recently"), team ticks say "turns finished".
+- **v30** — tester-simulation audit fixes: default owner name is the neutral
+  **Owner** (prefilled, clearing resets to it); update check tries the
+  GitHub web route first (no API rate limit) with the API as fallback;
+  fresh-install ghost team room, Bangla agent names, slot reset now clears
+  identity/links/usage/membership, guards for actions during a team round,
+  download cancel/sweep fixes, notification permission requested at first
+  download, Google sign-in hint (use email + code), corrupt-store guards,
+  small-screen caps. Usage rings phone-confirmed working.
+- **v29** — in-app update check: About → "Check for updates" (manual only)
+  reads the latest public GitHub release, compares versions, and can
+  download the APK through the download bubble (no slot cookies, host
+  allowlist, size verified when known) with an install prompt only after
+  you confirm.
+- **v28** — removed the hardcoded owner name: About → "Your name (shown to
+  your agents)" is stored locally and used in charters/envelopes/tasks;
+  neutral wording when unset (v30 made the default **Owner**).
 - **v27** — full audit fixes: downloads.json corruption guard, team job IDs /
   stale-reply protection, recipient revalidation, avatar animation race,
   truncated-download verification, bubble/toast/touch-target polish.

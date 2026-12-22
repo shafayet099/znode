@@ -11,8 +11,8 @@ lets those agents **work together in team group chats** inside one app.
 > web app: every slot is a WebView with its own data directory, so cookies and
 > logins never mix. There is no znode server and no znode account.
 
-Current version: **27.0** (versionCode 27) · minSdk 28 · targetSdk 34 ·
-pure Java, no Gradle, ~250 KB APK · **all features free, no plans, no paywall**
+Current version: **31.0** (versionCode 31) · minSdk 28 · targetSdk 34 ·
+pure Java, no Gradle, ~275 KB APK · **all features free, no plans, no paywall**
 
 ## Features
 
@@ -38,9 +38,19 @@ pure Java, no Gradle, ~250 KB APK · **all features free, no plans, no paywall**
   download inside the app to `Downloads/znode`, with an animated floating
   bubble, progress, cancel/retry, open/share, and APK install support — you
   can even download and install znode updates from inside znode.
-- **Usage rings** — weekly-usage ring + percentage on each agent in the rail,
-  with a 7-day snapshot chart on long-press. If the percentage can't be found
-  it honestly shows `--%` — never a fake number.
+- **Usage rings** — weekly-usage ring + percentage on each agent in the rail
+  (phone-confirmed working), with a 7-day snapshot chart on long-press. If the
+  percentage can't be found it honestly shows `--%` — never a fake number.
+- **Your name, your agents** — About → "Your name (shown to your agents)".
+  It defaults to the neutral **Owner** ("Owner says: …"); set your own name
+  and team charters, envelopes, and task messages use that instead. Stored
+  only on your phone.
+- **Check for updates** — About → "Check for updates" (manual tap only, no
+  background polling) checks this repo's latest public release and says
+  precisely whether you are behind, on the latest public release, or ahead
+  of it (a newer dev build). If an update is available you can download the
+  APK through the in-app download bubble and install it after confirming —
+  never a silent auto-install.
 - **Session restore** — switching slots or reopening the app returns each
   agent to the session you left.
 - **Diagnostics** — built-in log (view/copy/share) with no chat content, URLs,
@@ -63,11 +73,13 @@ Google sign-in is blocked inside embedded WebViews
 
 ## Install
 
-**APK:** download the signed APK from the
+**APK:** download the signed APK (`znode-v31.apk`) from the
 [latest GitHub Release](https://github.com/shafayet099/znode/releases/latest),
-or build it yourself (below) — it takes one script. Updates install **over** the old version —
-never uninstall first, or slot logins are lost. Keep the same signing key
-across your own builds for the same reason.
+or build it yourself (below) — it takes one script. Sign in to each slot
+with **email + code** (Google sign-in is blocked in WebViews). Updates
+install **over** the old version — never uninstall first, or slot logins
+are lost. Keep the same signing key across your own builds for the same
+reason. After installing, About → "Check for updates" keeps you current.
 
 ## Build from source
 

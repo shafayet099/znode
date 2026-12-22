@@ -13,7 +13,7 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 
 /**
- * v26 top-center toast pill (v24; moved clear of the slot top bar) (Shafayat's request): event text shows
+ * v26 top-center toast pill (v24; moved clear of the slot top bar) (user request): event text shows
  * near the top, a bit down (below the slot top bar), instead of
  * Android's bottom-center Toast. Clean pill: dark card, subtle
  * border + shadow, white 13sp medium text, max 2 lines, fade/slide
@@ -63,8 +63,12 @@ public final class TopToast {
                 Typeface.NORMAL));
             pill.setTextColor(Color.WHITE);
             pill.setGravity(Gravity.CENTER);
-            pill.setMaxLines(2);
-            pill.setMaxWidth(act.getResources().getDisplayMetrics().widthPixels - dpF.applyAsInt(72));
+            // v30: long guidance toasts (login/download help) were
+            // ellipsized at 2 lines, especially at large font scale.
+            pill.setMaxLines(longDuration ? 4 : 2);
+            pill.setMaxWidth(Math.max(dpF.applyAsInt(160),
+                act.getResources().getDisplayMetrics().widthPixels
+                    - dpF.applyAsInt(72)));
             pill.setEllipsize(android.text.TextUtils.TruncateAt.END);
             pill.setLineSpacing(0, 1.15f);
             pill.setPadding(dpF.applyAsInt(18), dpF.applyAsInt(10), dpF.applyAsInt(18), dpF.applyAsInt(10));

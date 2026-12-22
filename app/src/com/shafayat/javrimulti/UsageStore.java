@@ -76,6 +76,27 @@ public final class UsageStore {
         }
     }
 
+    /** Null = file exists but unreadable/corrupt; a mutation must
+     *  never overwrite it with a partial root (v30). */
+    private static JSONObject readRootForMutate(Context ctx) {
+        File f = file(ctx);
+        if (!f.exists() || f.length() == 0) return new JSONObject();
+        try {
+            if (f.length() > 512 * 1024) return null;
+            byte[] bytes = new byte[(int) f.length()];
+            try (FileInputStream in = new FileInputStream(f)) {
+                int off = 0, n;
+                while (off < bytes.length
+                        && (n = in.read(bytes, off, bytes.length - off)) > 0) {
+                    off += n;
+                }
+            }
+            return new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private interface Mutator { void apply(JSONObject root) throws Exception; }
 
     private static synchronized void mutate(Context ctx, Mutator m) {
@@ -83,20 +104,39 @@ public final class UsageStore {
         try (FileOutputStream fos = new FileOutputStream(lockFile, true);
              FileChannel ch = fos.getChannel();
              FileLock lock = ch.lock()) {
-            JSONObject root = readRoot(ctx);
+            JSONObject root = readRootForMutate(ctx);
+            if (root == null) {
+                Diagnostics.log("usage store unreadable; mutation skipped");
+                return;
+            }
             m.apply(root);
-            File tmp = new File(ctx.getFilesDir(), "usage.json.tmp");
+            File tmp = new File(ctx.getFilesDir(),
+                "usage.json." + android.os.Process.myPid() + ".tmp");
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 out.write(root.toString().getBytes(StandardCharsets.UTF_8));
                 out.flush();
             }
             if (!tmp.renameTo(file(ctx))) {
-                file(ctx).delete();
-                tmp.renameTo(file(ctx));
+                // Never delete the only good copy on rename failure.
+                try (FileOutputStream out = new FileOutputStream(file(ctx))) {
+                    out.write(root.toString()
+                        .getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                }
+                tmp.delete();
             }
         } catch (Throwable t) {
             Diagnostics.log("usage store failed: " + t);
         }
+    }
+
+    /** v30: slot reset — forget that slot's usage (it belonged to
+     *  the wiped login, not whoever logs in next). */
+    public static void clearSlot(Context ctx, int slot) {
+        mutate(ctx, root -> {
+            JSONObject slots = root.optJSONObject("slots");
+            if (slots != null) slots.remove(String.valueOf(slot));
+        });
     }
 
     private static JSONObject slotJson(JSONObject root, int slot,

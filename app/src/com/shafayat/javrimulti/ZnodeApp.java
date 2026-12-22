@@ -10,7 +10,7 @@ import android.webkit.WebView;
  *  v7 called it in BaseSlotActivity.onCreate(), so relaunching/recreating
  *  a slot activity inside an already-running slot process crashed with
  *  "Can't set data directory suffix: WebView already initialized"
- *  ("znode keeps stopping" on Shafayat's phone, confirmed in diagnostics).
+ *  ("znode keeps stopping" on the user's phone, confirmed in diagnostics).
  *  Now the suffix is set here, once, at process start: slot processes get
  *  their "slotN" suffix (same suffixes as v1-v7, logins survive), and the
  *  main process sets nothing and must never touch WebView/webkit. */

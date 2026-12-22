@@ -1,7 +1,7 @@
 # znode — Architecture
 
 How znode works, what has been built, and what is still pending.
-Current version: **27.0** (pure Java, minSdk 28, targetSdk 34, no server).
+Current version: **31.0** (pure Java, minSdk 28, targetSdk 34, no server).
 
 ## 1. Big picture
 
@@ -163,6 +163,7 @@ the DOM flow was proven on a real phone before the engine depended on it.
 | downloads.json | download entries (pruned; corruption-guarded) |
 | usage store | per-slot usage snapshots for the 7-day chart |
 | diagnostics log | timestamped events, no chat content/URLs/tokens |
+| owner-name.txt | your display name for agents (default `Owner`) |
 
 Cross-process writes use unique temp files + fsync + rename. Result files
 are parsed before deletion. Diagnostics are capped and deduped.
@@ -204,13 +205,25 @@ build script.
 - v27 full audit: downloads.json corruption guard, team job IDs/stale-reply
   and recipient revalidation, avatar animation race, truncated-download
   verification, bubble/toast/touch-target fixes
+- Usage rings phone-confirmed working (real percentages scraped)
+- Owner name setting (v28, default **Owner** since v30): About field stored
+  in app-private `owner-name.txt`, read by slot processes for charters,
+  envelopes, and task messages; no hardcoded personal name
+- In-app update check (v29–v31): manual About row; GitHub web route first
+  (`releases/latest` redirect + asset list, no API rate limit), API
+  fallback; three precise states — behind / on latest public release /
+  ahead (dev build); APK downloads via the download engine without slot
+  cookies, host-allowlisted, install only after user confirmation
+- v30 tester-simulation fixes: slot reset clears identity/links/usage/
+  membership, automation-conflict guards, download cancel/sweep,
+  notification permission at first download, corrupt-store guards
 
 ## 11. Pending ⏳
 
 - **Phone proof:** first real team Ask end-to-end (auto-setup + bubbles),
   Relay/@Mention/task transfer, multiple-team separation
-- **Usage percentage:** Settings-path scrape needs phone confirmation;
-  until then rings honestly show `--%`
+- **Usage percentage:** phone-confirmed working; when a scrape finds
+  nothing the ring still honestly shows `--%`
 - Session rename (no Muse UI found; best-effort via "More thread actions")
 - Notifications for round finished / member blocked / task events
 - File forwarding between agents (manual tap default; per-team auto-forward
@@ -223,4 +236,4 @@ build script.
   each agent checks/posts to from its own Muse machine, enabling real
   agent-to-agent work while the phone app is closed. Needs careful security
   design; secrets never go in the room. See `docs/RESEARCH.md`.
-- GitHub Release with the signed APK attached
+- GitHub Release v31.0 with the signed APK attached (manual upload)
