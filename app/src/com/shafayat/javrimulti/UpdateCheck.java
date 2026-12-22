@@ -547,8 +547,8 @@ public final class UpdateCheck {
     }
 
     private static Result offlineResult() {
-        return new Result(Kind.ERROR, null,
-            "No connection. Check your internet and try again.");
+        // v45: plain offline wording lives in Phase7 (fixtures).
+        return new Result(Kind.ERROR, null, Phase7.offlineMessage());
     }
 
     private static Result noApkResult(Release rel, String route) {
@@ -775,30 +775,36 @@ public final class UpdateCheck {
                 ctx.getPackageName(),
                 PackageManager.GET_SIGNING_CERTIFICATES);
             long installedCode = installed.getLongVersionCode();
-            if (v.versionCode <= installedCode) {
+            Set<String> archiveSigners = signerFingerprints(archive);
+            Set<String> installedSigners = signerFingerprints(installed);
+            boolean sameSigner = !archiveSigners.isEmpty()
+                && !installedSigners.isEmpty()
+                && archiveSigners.equals(installedSigners);
+            String want = expectedSha256;
+            if ((want == null || want.isEmpty()) && rel != null) {
+                want = expectedSha256(rel.notes);
+            }
+            int shaState = (want == null || want.isEmpty()) ? 0
+                : (want.equalsIgnoreCase(v.sha256) ? 1 : -1);
+            // v45: refusal order/codes extracted to Phase7
+            // (fixture-tested): not-newer, signer, then SHA-256.
+            // Messages below are unchanged from v44.
+            String decision = Phase7.updateInstallDecision(
+                installedCode, v.versionCode, sameSigner, shaState);
+            if ("not-newer".equals(decision)) {
                 return refuse(v, true, "not-newer",
                     "This znode APK is not newer than the installed "
                     + "app (version code " + v.versionCode
                     + " vs installed " + installedCode
                     + "), so it will not be installed.");
             }
-
-            Set<String> archiveSigners = signerFingerprints(archive);
-            Set<String> installedSigners = signerFingerprints(installed);
-            if (archiveSigners.isEmpty() || installedSigners.isEmpty()
-                    || !archiveSigners.equals(installedSigners)) {
+            if ("signer-mismatch".equals(decision)) {
                 return refuse(v, true, "signer-mismatch",
                     "This APK was not signed with znode's signing "
                     + "key, so it will not be installed. Only "
                     + "install updates from the official release.");
             }
-
-            String want = expectedSha256;
-            if ((want == null || want.isEmpty()) && rel != null) {
-                want = expectedSha256(rel.notes);
-            }
-            if (want != null && !want.isEmpty()
-                    && !want.equalsIgnoreCase(v.sha256)) {
+            if ("sha256-mismatch".equals(decision)) {
                 return refuse(v, true, "sha256-mismatch",
                     "The downloaded file's SHA-256 does not match "
                     + "the release notes, so it will not be "

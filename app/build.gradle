@@ -1,0 +1,171 @@
+// znode app module — Gradle migration (v41), NO behaviour change vs v40.
+//
+// Layout is deliberately unchanged so the manual fallback (app/build.sh)
+// keeps working on the same files:
+//   app/AndroidManifest.xml, app/src/**.java, app/res/**, app/deps/*.jar
+// Gradle output goes to app/build-gradle/ (NOT app/build/, which is the
+// manual build's scratch dir and holds gen/.../R.java for the fixtures).
+//
+// Signing: same keystore as every previous version (../javrimulti.keystore,
+// alias javrimulti) so v41 installs over v40 with logins intact. Passwords
+// are NEVER written in this repo: they come from the environment
+// (ZNODE_STORE_PASSWORD / ZNODE_KEY_PASSWORD) or from the gitignored
+// ../local.properties (znode.storePassword / znode.keyPassword).
+// See GRADLE-BUILD.md.
+
+plugins {
+    id 'com.android.application'
+}
+
+layout.buildDirectory.set(layout.projectDirectory.dir('build-gradle'))
+
+// --- signing secrets: env first, then local.properties (both untracked) ---
+def localProps = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.exists()) {
+    localPropsFile.withInputStream { localProps.load(it) }
+}
+def secret = { String envName, String propName ->
+    System.getenv(envName) ?: localProps.getProperty(propName)
+}
+
+android {
+    namespace 'com.shafayat.javrimulti'
+    compileSdk 34
+    buildToolsVersion '34.0.0'
+
+    defaultConfig {
+        applicationId 'com.shafayat.javrimulti'
+        minSdk 28
+        targetSdk 34
+        versionCode 45
+        versionName '45.0'
+    }
+
+    signingConfigs {
+        release {
+            storeFile rootProject.file('javrimulti.keystore')
+            storePassword secret('ZNODE_STORE_PASSWORD', 'znode.storePassword')
+            keyAlias secret('ZNODE_KEY_ALIAS', 'znode.keyAlias') ?: 'javrimulti'
+            keyPassword secret('ZNODE_KEY_PASSWORD', 'znode.keyPassword')
+            // Match the verified v40 result exactly: v3 only, 1 signer
+            // (apksigner verify on znode-v40.apk: v1/v2/v3.1/v4 false,
+            // v3 true). minSdk 28 needs nothing older.
+            enableV1Signing false
+            enableV2Signing false
+            enableV3Signing true
+            enableV4Signing false
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            // Manual build never minified/shrank; keep it that way.
+            minifyEnabled false
+            shrinkResources false
+            debuggable false
+        }
+        debug {
+            debuggable true
+        }
+    }
+
+    compileOptions {
+        // Manual build: javac -source 11 -target 11.
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile 'AndroidManifest.xml'
+            java.srcDirs = ['src']
+            res.srcDirs = ['res']
+            assets.srcDirs = []
+            jniLibs.srcDirs = []
+            aidl.srcDirs = []
+        }
+    }
+
+    lint {
+        // At migration (v41): 0 errors, 183 pre-existing warnings.
+        // Errors gate an explicit lint run; assembleRelease does not
+        // run lint. Run: ./gradlew :app:lintRelease
+        abortOnError true
+        checkReleaseBuilds false
+    }
+
+    packaging {
+        resources {
+            excludes += ['/META-INF/{AL2.0,LGPL2.1}']
+        }
+        dex {
+            // Manual build zip-compressed classes.dex (APK ~386 KB);
+            // AGP default stores it uncompressed (APK ~774 KB). Compress
+            // it like before — same dex, smaller download/install.
+            useLegacyPackaging = true
+        }
+    }
+}
+
+dependencies {
+    // Proper Maven dependency, same version the manual build dexed from
+    // app/deps/webkit-classes.jar (META-INF/androidx.webkit_webkit.version
+    // = 1.12.1; classes.jar in the AAR is byte-size identical).
+    //
+    // Two transitive deps are deliberately kept OUT of the runtime dex to
+    // preserve the exact v40 runtime (manual d8 input was only
+    // webkit-classes.jar + annotation-experimental-classes.jar):
+    //  - androidx.core:core:1.1.0 — never dexed before; its AAR manifest
+    //    would add android:appComponentFactory=CoreComponentFactory and
+    //    ~675 KB of unused classes. The only webkit class referencing it
+    //    is WebViewAssetLoader$Builder, which znode does not use.
+    //  - androidx.annotation:annotation:1.8.1 — compile-classpath only in
+    //    the manual build (javac classpath, not d8 input); kept compileOnly
+    //    below at the same version.
+    // androidx.annotation:annotation-experimental:1.4.1 stays runtime,
+    // exactly as manual d8 included it. Its transitive
+    // org.jetbrains.kotlin:kotlin-stdlib is excluded for the same reason:
+    // manual d8 never dexed it (annotation classes only, no Kotlin code
+    // in znode); including it bloats classes.dex 732 KB -> 2.56 MB.
+    implementation('androidx.webkit:webkit:1.12.1') {
+        exclude group: 'androidx.core', module: 'core'
+        exclude group: 'androidx.annotation', module: 'annotation'
+        exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib'
+    }
+    compileOnly 'androidx.annotation:annotation:1.8.1'
+}
+
+// 160-case JVM fixture suite (v45) (tools/fixtures). Depends on the release
+// resources so a fresh checkout has an R class for the fixtures to compile
+// against (run.sh prefers the newest of manual R.java / Gradle R.jar).
+tasks.register('fixtureTest', Exec) {
+    group = 'verification'
+    description = 'Run the fixture tools/fixtures suite on the JVM.'
+    dependsOn 'processReleaseResources'
+    workingDir rootProject.projectDir
+    commandLine 'bash', 'tools/fixtures/run.sh'
+    environment 'JAVA_HOME', System.getProperty('java.home')
+}
+
+// Copy the signed release APK to the project root with the usual name,
+// e.g. znode-v41.apk (same place/name pattern as every manual build).
+// Single-file input/output so Gradle validation doesn't treat the whole
+// project root as this task's output.
+def releaseApkFile = layout.buildDirectory.file('outputs/apk/release/app-release.apk')
+def packagedApkFile = rootProject.layout.projectDirectory
+        .file("znode-v${android.defaultConfig.versionCode}.apk")
+tasks.register('packageReleaseApk') {
+    group = 'build'
+    description = 'assembleRelease + copy APK to ../znode-v<versionCode>.apk'
+    dependsOn 'assembleRelease'
+    inputs.file(releaseApkFile)
+    outputs.file(packagedApkFile)
+    doLast {
+        java.nio.file.Files.copy(
+            releaseApkFile.get().asFile.toPath(),
+            packagedApkFile.asFile.toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
+}

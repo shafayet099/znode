@@ -1,8 +1,9 @@
 # znode — Architecture
 
 How znode works, what has been built, and what is still pending.
-Current version: **40.0** (pure Java, minSdk 28, targetSdk 34, no server).
-In-app self-test **8/8 passed on a real phone, 2026-12-23**.
+Current version: **45.0** (pure Java, minSdk 28, targetSdk 34, no server).
+In-app self-test **16/16 passed on a real phone at v44, 2026-12-23**
+(v45 keeps the same 16 steps; 160/160 JVM fixtures, lint 0 errors).
 
 ## 1. Big picture
 
@@ -84,8 +85,9 @@ so handing the URL to Android's DownloadManager fails silently. Instead:
   files panel, auto-hides ~10 s after finishing. Download events poke the
   bubble immediately (instant downloads still show a minimum animation).
 - Length verification: truncated downloads are marked failed, never "done".
-- Permissions (4 total): `INTERNET`, `ACCESS_NETWORK_STATE`,
-  `POST_NOTIFICATIONS`, `REQUEST_INSTALL_PACKAGES`.
+- Permissions (5 total): `INTERNET`, `ACCESS_NETWORK_STATE`,
+  `POST_NOTIFICATIONS`, `REQUEST_INSTALL_PACKAGES`, and
+  `USE_BIOMETRIC` (v44 app lock).
 
 ## 5. Team chat engine
 
@@ -133,7 +135,7 @@ team room is the master copy; znode relays between sessions.
 - **Usage-aware routing is user-configured only** (ask / skip / transfer /
   always include), announced in the room; never automatic.
 
-### Headless engine (v34–v40)
+### Headless engine (v34–v45)
 
 Team rounds no longer drive the visible slot pages. After a one-time
 sign-in per agent (Settings → Team engine), each agent also has an
@@ -167,15 +169,19 @@ migrated) falls back to the old slot screens with a plain note.
   on finish/cancel; an orphaned round on resume is reported
   "interrupted, nothing resent" — never auto-resent.
 
-### Developer mode and self-test (v33/v38)
+### Developer mode and self-test (v33/v38, grown to 16 steps by v44)
 
 Tap the Settings logo/version 7× to unlock Developer mode (probe,
 diagnostics, re-fetch) — normal Settings stays clean. **Run self-test**
-runs 8 sequential checks in one tap (environment/identities, team Ask,
-repeat Ask, @Mention, Relay, tiny download, dry update check, diagnostics
-codes), headless-only, no auto-approve, with a redacted copy/share report
-(codes + short excerpts; no tokens/cookies/URLs). v40 passed **8/8** on a
-real phone (2026-12-23).
+runs the phone checks in one tap (environment/identities, team Ask,
+repeat Ask, @Mention, Relay, tiny download, dry update check,
+diagnostics codes, and since v42–v44 also global search, export/import
+dry run, activity, broadcast dry run, roles/tasks/files dry run,
+lock/quiet-hours, shortcuts/theme/language, and health/storage dry
+checks), headless-only, no auto-approve, with a redacted copy/share
+report (codes + short excerpts; no tokens/cookies/URLs). v40 passed
+**8/8**, v43 **13/13**, and v44 **16/16** on a real phone
+(2026-12-23); v45 keeps the same 16 steps.
 
 ### Hardening (v37)
 
@@ -188,6 +194,56 @@ WebView, backup + data-extraction rules excluding all app data from
 cloud backup and device transfer, update verification by package +
 versionCode + signer + SHA-256, filename bidi-strip/cap, and
 approval/logged-out/limit classification instead of generic failures.
+
+### Data layer, team power, polish/security, hardening (v42–v45)
+
+- **Phase 4 data (v42, `DataDb` / `BackupData`):** a minimal SQLite
+  mirror of the JSON stores (agents, teams, messages, tasks, files,
+  usage snapshots, activity events, full-text search with a LIKE
+  fallback). Dual-read contract: the JSON files stay the source of
+  truth for every existing flow; if SQLite fails the app keeps working
+  from JSON and nothing is wiped to make the DB fit. This powers
+  global search and the Monitor. Export/import backup covers teams,
+  tasks, timelines, and plain settings only — never passwords, logins,
+  cookies, session links, or tokens — and import merges with fresh ids
+  instead of overwriting. The v43 export fix made the secret scan
+  tokenised (ordinary words like "password" in a note no longer fail
+  the dry check) while still stripping/redacting real secrets at any
+  depth.
+- **Phase 5 team power (v43, `TeamPower`):** roles/divisions and an
+  optional manager carried in the charter, role-suggestion chips,
+  Broadcast mode with per-agent results, shared team files (manual
+  forward by default; auto-forward is an announced per-team opt-in),
+  task lifecycle queued → working → blocked → verify → done with
+  verify-by and transfer notes, an optional manager summary after
+  Ask/Broadcast, and scheduled team tasks that run only while znode is
+  open (the limit is stated in the UI).
+- **Phase 6 polish/security/reach (v44, `Phase6`):** optional app lock
+  (PIN stored only as a salted hash, biometric unlock with PIN
+  fallback, lock timing, applied on main/slot/profile-login resumes),
+  dynamic shortcuts per agent/team, grouped team notifications with
+  quiet hours, login-health & storage (clear caches only, logins
+  kept), dark/light/system themes, Bangla/English core labels,
+  font-size options, first-run onboarding that existing users are
+  never nagged with, and an accessibility pass. Safe defaults:
+  everything opt-in/off by default except shortcuts and team
+  notifications. Legacy slot processes stay as fallback; normal UI is
+  profile-first.
+- **Phase 7 release hardening (v45, `Phase7`):** no new feature
+  surface. The v44 decisions for fresh install vs update, logged-out,
+  offline, low-RAM trim thresholds, delete-team-mid-round (only that
+  team's waiting slot is cancelled), process death (orphaned headless
+  jobs are cleared and reported, never resent), migration/re-login
+  honesty labels, update-install refusal order
+  (`not-newer` → `signer-mismatch` → `sha256-mismatch` → `verified`),
+  rollback limits, and developer-diagnostics visibility were extracted
+  into pure helpers with no Android imports, wired back into the same
+  call sites with identical strings/codes, and covered by the JVM
+  fixture suite (**160/160**). One user-facing addition: a Guides row,
+  "Updates & rollback", stating that Android will not install an older
+  versionCode over a newer one, so rollback means export backup →
+  uninstall (logins lost) → install old APK → import → sign in again.
+  See `RELEASE-v45.md`.
 
 ### Probe
 
@@ -221,6 +277,8 @@ the DOM flow was proven on a real phone before the engine depended on it.
 | usage store | per-slot usage snapshots for the 7-day chart |
 | diagnostics log | timestamped events, no chat content/URLs/tokens |
 | owner-name.txt | your display name for agents (default `Owner`) |
+| SQLite mirror (v42) | searchable/countable copy of the JSON stores; JSON stays source of truth |
+| backup export (v42) | user-chosen file: teams/tasks/timelines/settings only, never logins |
 
 Cross-process writes use unique temp files + fsync + rename. Result files
 are parsed before deletion. Diagnostics are capped and deduped.
@@ -241,13 +299,23 @@ are parsed before deletion. Diagnostics are capped and deduped.
 
 ## 9. Build
 
-Pure Java, no Gradle: `aapt2 → javac (11) → d8 → zipalign → apksigner`
-via `app/build.sh`, JDK 17 + build-tools 34.0.0. Signing key is generated
-locally on first build (password from `ZNODE_KS_PASS`) and must be kept
-for update continuity. Binary assets (artwork + vendored AndroidX WebKit /
-annotation jars, Apache-2.0) are stored base64 under
-`app/assets-base64/` and decoded by the build script into `app/res/` and
-`app/deps/`.
+Pure Java. Since v41 the primary build is Gradle (wrapper 8.7, AGP
+8.5.2, JDK 17, compile/target SDK 34, Java 11, no minify) on the
+unchanged layout (`app/AndroidManifest.xml`, `app/src/**`, `app/res/**`);
+the manual `aapt2 → javac (11) → d8 → zipalign → apksigner` pipeline
+via `app/build.sh` remains as a no-network fallback. Both produce the
+same package signed with the same key, so builds install over each
+other with logins intact. Signing passwords come from the environment
+only (`ZNODE_STORE_PASSWORD` / `ZNODE_KEY_PASSWORD` for Gradle,
+`ZNODE_KS_PASS` for the manual script) and are never written in this
+repo; the keystore itself is local and git-ignored. AndroidX WebKit
+1.12.1 is a Maven dependency for Gradle, with transitives excluded to
+preserve the exact pre-Gradle runtime dex (see `app/build.gradle` and
+`GRADLE-BUILD.md`). Binary assets (artwork, vendored jars, the Gradle
+wrapper jar, the fixture org.json jar) are stored base64 so the repo
+stays text and are decoded before use. The 160-case JVM fixture suite
+in `tools/fixtures/` runs via `./gradlew :app:fixtureTest`; lint is
+0 errors / 181 warnings at v45.
 
 ## 10. Status — done ✅
 
@@ -286,6 +354,20 @@ annotation jars, Apache-2.0) are stored base64 under
 - v38 in-app self-test; **v40 self-test 8/8 on a real phone
   (2026-12-23)**: environment, Ask, repeat Ask, @Mention, Relay,
   download, dry update check, diagnostics
+- v41 Gradle migration with no behaviour change (dex identical to v40
+  plus two empty library `R` classes, same certificate); self-test
+  8/8 on phone; manual fallback kept
+- v42 Phase 4 data: SQLite mirror + global search + Monitor +
+  export/import backup (never logins) + approval tap-through
+- v43 export secret-scan fix + Phase 5 team power (roles/manager,
+  Broadcast, shared files, task lifecycle, manager summary, scheduled
+  tasks while open); self-test **13/13 on phone**
+- v44 Phase 6 polish/security/reach (app lock, shortcuts, quiet-hours
+  notifications, login health/storage, themes, Bangla labels,
+  onboarding); self-test **16/16 on phone**
+- v45 Phase 7 release hardening: pure decision helpers + **160/160
+  JVM fixtures**, lint 0 errors, rollback limits stated in-app and in
+  `RELEASE-v45.md`; same 16-step self-test as v44
 
 ## 11. Pending ⏳
 
@@ -294,9 +376,7 @@ annotation jars, Apache-2.0) are stored base64 under
 - **Usage percentage:** phone-confirmed working; when a scrape finds
   nothing the ring still honestly shows `--%`
 - Session rename (no Muse UI found; best-effort via "More thread actions")
-- Notifications for round finished / member blocked / task events
-- File forwarding between agents (manual tap default; per-team auto-forward
-  opt-in designed, not built)
+- Task-event notifications beyond team finished/blocked (v44)
 - Low-usage routing UI (ask/skip/transfer rules designed, not built)
 - Deferred audit items: cross-process FileLock redesign, RecyclerView
   diffing/shared avatar player, per-download bridge tokens, timeline UUIDs,
@@ -305,6 +385,8 @@ annotation jars, Apache-2.0) are stored base64 under
   each agent checks/posts to from its own Muse machine, enabling real
   agent-to-agent work while the phone app is closed. Needs careful security
   design; secrets never go in the room. See `docs/RESEARCH.md`.
-- GitHub Release v40.0 with the signed APK attached (manual upload)
-- Gradle migration as its own no-behaviour-change version; retire legacy
-  `:slot` processes after proven migration
+- GitHub Release v45.0 with the signed APK attached (manual upload)
+- Retire legacy `:slot` processes after proven migration on more
+  agents/phones (kept as fallback; migration proof so far is the
+  developer's agents)
+- v45 phone self-test run (same 16 steps that passed 16/16 at v44)

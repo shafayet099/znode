@@ -1,7 +1,6 @@
 package com.shafayat.javrimulti;
 
 import android.app.Activity;
-import android.content.ComponentCallbacks2;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -64,6 +63,10 @@ import androidx.webkit.WebViewFeature;
  */
 public abstract class BaseSlotActivity extends Activity {
     protected abstract int slotNumber();
+
+    @Override protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(Phase6.wrap(base));
+    }
 
     private static final String HOME = "https://muse.ai";
     private static final String DESKTOP_UA =
@@ -395,7 +398,7 @@ public abstract class BaseSlotActivity extends Activity {
         else sub = name.equalsIgnoreCase("Slot " + slotNumber())
             ? "" : "Slot " + slotNumber();
         titleView.setText(sub.isEmpty() ? name : name + "  •  " + sub);
-        titleView.setTextColor(Color.WHITE);
+        titleView.setTextColor(Theme.TEXT);
     }
 
     /** After a successful identity grab, reflect name/pic in the top bar. */
@@ -425,7 +428,7 @@ public abstract class BaseSlotActivity extends Activity {
         t.setTextSize(15);
         t.setGravity(Gravity.CENTER);
         t.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        t.setTextColor(active ? Color.WHITE : Theme.MUTED);
+        t.setTextColor(active ? Theme.TEXT : Theme.MUTED);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(13));
         if (active) {
@@ -445,7 +448,7 @@ public abstract class BaseSlotActivity extends Activity {
     private FrameLayout barButton(int iconRes, String desc,
             View.OnClickListener listener) {
         FrameLayout b = new FrameLayout(this);
-        ImageView iv = Icons.view(this, iconRes, Color.WHITE, 21);
+        ImageView iv = Icons.view(this, iconRes, Theme.TEXT, 21);
         FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(21), dp(21));
         ilp.gravity = Gravity.CENTER;
         iv.setLayoutParams(ilp);
@@ -501,7 +504,7 @@ public abstract class BaseSlotActivity extends Activity {
         panel.addView(icon);
 
         errorText = new TextView(this);
-        errorText.setTextColor(Color.WHITE);
+        errorText.setTextColor(Theme.TEXT);
         errorText.setTextSize(16);
         errorText.setGravity(Gravity.CENTER);
         errorText.setLineSpacing(0, 1.3f);
@@ -511,7 +514,7 @@ public abstract class BaseSlotActivity extends Activity {
         Button retry = new Button(this);
         retry.setText("Try again");
         retry.setAllCaps(false);
-        retry.setTextColor(Color.WHITE);
+        retry.setTextColor(Theme.TEXT);
         GradientDrawable retryBg = new GradientDrawable();
         retryBg.setCornerRadius(dp(12));
         retryBg.setColor(Theme.ACCENT);
@@ -529,7 +532,7 @@ public abstract class BaseSlotActivity extends Activity {
         Button home = new Button(this);
         home.setText("Back to slots");
         home.setAllCaps(false);
-        home.setTextColor(Color.WHITE);
+        home.setTextColor(Theme.TEXT);
         GradientDrawable homeBg = new GradientDrawable();
         homeBg.setCornerRadius(dp(12));
         homeBg.setColor(Theme.INPUT);
@@ -1434,6 +1437,7 @@ public abstract class BaseSlotActivity extends Activity {
     // ---------- Lifecycle / memory ----------
 
     @Override protected void onPause() {
+        Phase6.noteBackground();
         super.onPause();
         if (web != null) saveRestorePoint(web.getUrl());
         handler.removeCallbacks(restorePoll);
@@ -1447,6 +1451,7 @@ public abstract class BaseSlotActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        Phase6.maybeLock(this);
         if (downloadBubble != null) downloadBubble.start();
         handler.removeCallbacks(restorePoll);
         handler.postDelayed(restorePoll, 3000);
@@ -1468,12 +1473,11 @@ public abstract class BaseSlotActivity extends Activity {
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
         if (web == null) return;
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
-            web.clearCache(false);
-        }
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            web.freeMemory();
-        }
+        // v45: thresholds extracted to Phase7.lowRamAction
+        // (fixture-tested); cache clear keeps logins.
+        int action = Phase7.lowRamAction(level);
+        if ((action & 1) != 0) web.clearCache(false);
+        if ((action & 2) != 0) web.freeMemory();
     }
 
     @Override protected void onSaveInstanceState(Bundle outState) {
@@ -3682,7 +3686,7 @@ public abstract class BaseSlotActivity extends Activity {
             name.setText(myName());
             name.setTextSize(19);
             name.setTypeface(Typeface.DEFAULT_BOLD);
-            name.setTextColor(Color.WHITE);
+            name.setTextColor(Theme.TEXT);
             name.setGravity(Gravity.CENTER);
             name.setPadding(0, dp(10), 0, 0);
             col.addView(name);
@@ -3716,7 +3720,7 @@ public abstract class BaseSlotActivity extends Activity {
                 Button b = new Button(this);
                 b.setText(labels[i]);
                 b.setAllCaps(false);
-                b.setTextColor(Color.WHITE);
+                b.setTextColor(Theme.TEXT);
                 GradientDrawable bg = new GradientDrawable();
                 bg.setCornerRadius(dp(12));
                 bg.setColor(i == 0 ? Theme.ACCENT : Theme.INPUT);
@@ -4496,7 +4500,7 @@ public abstract class BaseSlotActivity extends Activity {
         card.setElevation(dp(8));
 
         probeTitleView = new TextView(this);
-        probeTitleView.setTextColor(Color.WHITE);
+        probeTitleView.setTextColor(Theme.TEXT);
         probeTitleView.setTextSize(16);
         probeTitleView.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(probeTitleView);
@@ -4546,7 +4550,7 @@ public abstract class BaseSlotActivity extends Activity {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
-        b.setTextColor(Color.WHITE);
+        b.setTextColor(Theme.TEXT);
         b.setTextSize(13);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(11));
@@ -4599,10 +4603,10 @@ public abstract class BaseSlotActivity extends Activity {
                 row.setTextSize(13);
                 row.setLineSpacing(0, 1.25f);
                 row.setPadding(0, dp(3), 0, dp(3));
-                row.setTextColor("ok".equals(status) ? Color.WHITE
+                row.setTextColor("ok".equals(status) ? Theme.TEXT
                     : "running".equals(status) ? Theme.ACCENT_LIGHT
-                    : "failed".equals(status) ? Color.WHITE
-                    : "partial".equals(status) ? Color.WHITE
+                    : "failed".equals(status) ? Theme.TEXT
+                    : "partial".equals(status) ? Theme.TEXT
                     : Theme.MUTED);
                 if ("running".equals(status) || "failed".equals(status)
                         || "partial".equals(status)) {

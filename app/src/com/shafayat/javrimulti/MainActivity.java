@@ -113,11 +113,22 @@ public class MainActivity extends Activity implements TeamPage.Host {
     private TextView engineDetailView;
     private long devTapLastAt = 0L;
 
+    @Override protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(Phase6.wrap(base));
+    }
+
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         store = new SlotStore(this);
         teamStore = new TeamStore(this);
         teamPage = new TeamPage(this, store, teamStore, this);
+        // v42 Phase 4: SQLite mirror + activity (JSON stays truth).
+        new Thread(() -> {
+            try {
+                DataDb.get(this).syncAll(this);
+                DataDb.get(this).logActivity("app_open", "");
+            } catch (Throwable ignored) { }
+        }).start();
 
         // v15 shell (home collapse forensic rewrite, see BUILD-LOG):
         // root horizontal [rail fixed | pages weight 1]; each page is a
@@ -170,6 +181,12 @@ public class MainActivity extends Activity implements TeamPage.Host {
             FrameLayout.LayoutParams.MATCH_PARENT));
         handleOpenTab(getIntent());
         showPage(currentTab);
+        Phase6.refreshShortcuts(this, store, teamStore);
+        new android.os.Handler(android.os.Looper.getMainLooper())
+            .postDelayed(() -> {
+                if (!isFinishing() && !isDestroyed())
+                    Phase6.maybeOnboard(this, store, this::addAgent);
+            }, 600);
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -181,6 +198,24 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     private void handleOpenTab(Intent intent) {
         if (intent == null) return;
+        Phase6.clearBadge(this);
+        int openSlot = intent.getIntExtra("openSlot", 0);
+        if (openSlot >= 1 && openSlot <= SlotStore.SLOT_COUNT) {
+            intent.removeExtra("openSlot");
+            final int os = openSlot;
+            new android.os.Handler(android.os.Looper.getMainLooper())
+                .postDelayed(() -> {
+                    if (!isFinishing() && !isDestroyed())
+                        openSlot(os, null);
+                }, 350);
+        }
+        String openTeamId = intent.getStringExtra("openTeamId");
+        if (openTeamId != null && !openTeamId.isEmpty()) {
+            intent.removeExtra("openTeamId");
+            currentTeamId = openTeamId;
+            currentTab = "team";
+            if (teamPage != null) teamPage.setTeam(currentTeamId);
+        }
         int profileSlot = intent.getIntExtra("openProfile", 0);
         if (profileSlot >= 1 && profileSlot <= SlotStore.SLOT_COUNT) {
             intent.removeExtra("openProfile");
@@ -219,7 +254,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     private View buildFab() {
         FrameLayout fab = new FrameLayout(this);
-        ImageView fabIcon = Icons.view(this, R.drawable.ic_plus, Color.WHITE, 26);
+        ImageView fabIcon = Icons.view(this, R.drawable.ic_plus, Theme.ON_ACCENT, 26);
         FrameLayout.LayoutParams filp = new FrameLayout.LayoutParams(dp(26), dp(26));
         filp.gravity = Gravity.CENTER;
         fabIcon.setLayoutParams(filp);
@@ -276,7 +311,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         LinearLayout rail = new LinearLayout(this);
         rail.setOrientation(LinearLayout.VERTICAL);
         rail.setGravity(Gravity.CENTER_HORIZONTAL);
-        rail.setBackgroundColor(Color.rgb(7, 7, 11)); // near-black, darker than BG
+        rail.setBackgroundColor(Theme.SURFACE);
         rail.setPadding(0, dp(14), 0, dp(12));
         rail.setLayoutParams(new LinearLayout.LayoutParams(
             dp(64), LinearLayout.LayoutParams.MATCH_PARENT));
@@ -292,7 +327,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         logoBg.setStroke(dp(1), Theme.BORDER);
         logo.setBackground(ripple(logoBg));
         logo.setPadding(dp(3), dp(3), dp(3), dp(3));
-        logo.setLayoutParams(new LinearLayout.LayoutParams(dp(46), dp(46)));
+        logo.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
         logo.setContentDescription("znode home");
         logo.setOnClickListener(v -> showPage("slots"));
         rail.addView(logo);
@@ -341,7 +376,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         iv.setLayoutParams(ilp);
         t.addView(iv);
         t.setContentDescription(desc);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
         lp.setMargins(0, dp(4), 0, dp(4));
         t.setLayoutParams(lp);
         return t;
@@ -350,7 +385,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
     private void styleRailButton(FrameLayout t, boolean active) {
         View iv = t.findViewWithTag("icon");
         if (iv instanceof ImageView) Icons.tint((ImageView) iv,
-            active ? Color.WHITE : MUTED);
+            active ? Theme.TEXT : MUTED);
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
         bg.setColor(active ? Theme.ACCENT_SOFT : Theme.CARD);
@@ -387,7 +422,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             View pill = new View(this);
             GradientDrawable pillBg = new GradientDrawable();
             pillBg.setCornerRadius(dp(3));
-            pillBg.setColor(Color.WHITE);
+            pillBg.setColor(Theme.TEXT);
             pill.setBackground(pillBg);
             FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
                 dp(4), dp(s == active ? 34 : 10));
@@ -499,7 +534,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             LinearLayout.LayoutParams.MATCH_PARENT, dp(64)));
         TextView title = new TextView(this);
         title.setText("znode");
-        title.setTextColor(Color.WHITE);
+        title.setTextColor(Theme.TEXT);
         title.setTextSize(22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setContentDescription("znode");
@@ -562,7 +597,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         searchInput = new EditText(this);
         searchInput.setHint("Search agents and teams…");
         searchInput.setSingleLine(true);
-        searchInput.setTextColor(Color.WHITE);
+        searchInput.setTextColor(Theme.TEXT);
         searchInput.setHintTextColor(MUTED);
         searchInput.setTextSize(15);
         GradientDrawable sbg = new GradientDrawable();
@@ -658,7 +693,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         for (int i = 0; i < 3; i++) {
             if (folderTabs[i] == null) continue;
             boolean active = keys[i].equals(folder);
-            folderTabs[i].setTextColor(active ? Color.WHITE : MUTED);
+            folderTabs[i].setTextColor(active ? Theme.TEXT : MUTED);
             folderTabs[i].setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             GradientDrawable bg = new GradientDrawable();
             bg.setCornerRadius(dp(16));
@@ -780,7 +815,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             TextView init = new TextView(this);
             init.setText(name.isEmpty() ? "T"
                 : name.substring(0, 1).toUpperCase(Locale.ROOT));
-            init.setTextColor(Color.WHITE);
+            init.setTextColor(Theme.ON_ACCENT);
             init.setTextSize(22);
             init.setTypeface(Typeface.DEFAULT_BOLD);
             init.setGravity(Gravity.CENTER);
@@ -800,7 +835,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         TextView nameView = new TextView(this);
         nameView.setText(name);
-        nameView.setTextColor(Color.WHITE);
+        nameView.setTextColor(Theme.TEXT);
         nameView.setTextSize(16);
         nameView.setTypeface(Typeface.DEFAULT_BOLD);
         nameView.setMaxLines(1);
@@ -894,7 +929,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
         TextView name = new TextView(this);
         name.setText(empty ? "Add agent" : store.name(slot));
-        name.setTextColor(Color.WHITE);
+        name.setTextColor(Theme.TEXT);
         name.setTextSize(16);
         name.setTypeface(Typeface.DEFAULT_BOLD);
         name.setMaxLines(1);
@@ -941,7 +976,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         if (recent) {
             TextView badge = new TextView(this);
             badge.setText("");
-            badge.setTextColor(Color.WHITE);
+            badge.setTextColor(Theme.ON_ACCENT);
             badge.setTextSize(9);
             badge.setGravity(Gravity.CENTER);
             GradientDrawable bbg = new GradientDrawable();
@@ -1081,7 +1116,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             FrameLayout.LayoutParams.WRAP_CONTENT));
         TextView title = new TextView(this);
         title.setText("Downloads");
-        title.setTextColor(Color.WHITE);
+        title.setTextColor(Theme.TEXT);
         title.setTextSize(22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(dp(16), dp(8), dp(16), dp(2));
@@ -1136,7 +1171,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
                     R.drawable.ic_download_bold, false));
                 TextView emptyTitle = new TextView(this);
                 emptyTitle.setText("No downloads yet");
-                emptyTitle.setTextColor(Color.WHITE);
+                emptyTitle.setTextColor(Theme.TEXT);
                 emptyTitle.setTextSize(16);
                 emptyTitle.setTypeface(Typeface.DEFAULT_BOLD);
                 emptyTitle.setGravity(Gravity.CENTER);
@@ -1173,7 +1208,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
         TextView icon = new TextView(this);
         icon.setText(downloadKindLabel(e));
-        icon.setTextColor(e.isApk() ? Color.WHITE : Theme.ACCENT_LIGHT);
+        icon.setTextColor(e.isApk() ? Theme.ON_ACCENT : Theme.ACCENT_LIGHT);
         icon.setTextSize(11);
         icon.setTypeface(Typeface.DEFAULT_BOLD);
         icon.setGravity(Gravity.CENTER);
@@ -1192,7 +1227,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         TextView name = new TextView(this);
         name.setText(e.name);
-        name.setTextColor(Color.WHITE);
+        name.setTextColor(Theme.TEXT);
         name.setTextSize(15);
         name.setMaxLines(2);
         texts.addView(name);
@@ -1265,7 +1300,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
                 || "cancelled".equals(e.status)) {
             TextView retry = new TextView(this);
             retry.setText("Retry");
-            retry.setTextColor(Color.WHITE);
+            retry.setTextColor(Theme.TEXT);
             retry.setTextSize(13);
             retry.setTypeface(Typeface.DEFAULT_BOLD);
             retry.setGravity(Gravity.CENTER);
@@ -1439,6 +1474,9 @@ public class MainActivity extends Activity implements TeamPage.Host {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(16), dp(12), dp(16), dp(12));
         row.setClickable(true);
+        row.setFocusable(true);
+        row.setMinimumHeight(dp(56));
+        row.setContentDescription(title);
         row.setBackground(ripple(null));
         FrameLayout iconView = new FrameLayout(this);
         ImageView iconImg = Icons.view(this, icon, Theme.ACCENT_LIGHT, 20);
@@ -1460,7 +1498,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         TextView titleView = new TextView(this);
         titleView.setText(title);
-        titleView.setTextColor(Color.WHITE);
+        titleView.setTextColor(Theme.TEXT);
         titleView.setTextSize(16);
         texts.addView(titleView);
         TextView detailView = new TextView(this);
@@ -1558,6 +1596,69 @@ public class MainActivity extends Activity implements TeamPage.Host {
         engineDetailView = engineDetailOut[0];
         col.addView(engineRow);
 
+        // v44 Phase 6: polish/security/reach (opt-in defaults).
+        col.addView(Ui.sectionHeader(this, "Polish & security"));
+        col.addView(settingsActionRow(R.drawable.ic_settings,
+            Phase6.t(this, "app_lock"),
+            Phase6.lockEnabled(this)
+                ? "On — PIN"
+                    + (Phase6.biometricEnabled(this)
+                        ? " + fingerprint/face when available" : "")
+                : "Off — set a PIN, optional fingerprint/face",
+            v -> Phase6.showLockSheet(this, this::recreate)));
+        col.addView(settingsActionRow(R.drawable.ic_layers,
+            Phase6.t(this, "appearance"),
+            "Theme " + Phase6.themeMode(this) + " · "
+                + ("bn".equals(Phase6.language(this))
+                    ? "বাংলা core labels" : "English")
+                + " · font " + Math.round(Phase6.fontScale(this) * 100)
+                + "%",
+            v -> Phase6.showAppearanceSheet(this)));
+        col.addView(settingsActionRow(R.drawable.ic_bell,
+            Phase6.t(this, "notifications"),
+            Phase6.notificationsEnabled(this)
+                ? "Team finished/blocked, grouped"
+                    + (Phase6.quietEnabled(this)
+                        ? ", quiet hours on" : "")
+                : "Off",
+            v -> Phase6.showNotificationsSheet(this)));
+        col.addView(settingsActionRow(R.drawable.ic_pin,
+            Phase6.t(this, "shortcuts"),
+            "Long-press the znode icon, or pin an agent/team here",
+            v -> Phase6.showShortcutsSheet(this, store, teamStore)));
+        col.addView(settingsActionRow(R.drawable.ic_activity,
+            Phase6.t(this, "health"),
+            "Per-agent profile/legacy state, storage, clear caches "
+                + "(logins kept)",
+            v -> Phase6.showHealthSheet(this, store)));
+        col.addView(settingsActionRow(R.drawable.ic_book_open,
+            Phase6.t(this, "welcome"),
+            "Replay the first-run guide",
+            v -> Phase6.showOnboarding(this, this::addAgent)));
+
+        // v42 Phase 4: data layer, user-facing.
+        col.addView(Ui.sectionHeader(this, "Data"));
+        col.addView(settingsActionRow(R.drawable.ic_search,
+            "Search everything",
+            "Agents, teams, team messages, tasks and downloaded "
+            + "files — one search, on this phone only.",
+            v -> showGlobalSearch()));
+        col.addView(settingsActionRow(R.drawable.ic_activity,
+            "Monitor",
+            "Sessions, opens and team rounds for the last 7 days, "
+            + "plus usage history. Local only, no analytics server.",
+            v -> showMonitor()));
+        col.addView(settingsActionRow(R.drawable.ic_share_2,
+            "Export backup",
+            "Teams, tasks and settings to a file you choose. "
+            + "Never passwords, logins or cookies.",
+            v -> exportBackup()));
+        col.addView(settingsActionRow(R.drawable.ic_folder,
+            "Import backup",
+            "Merge a znode backup file. Existing teams are kept, "
+            + "sign-ins are never touched.",
+            v -> importBackup()));
+
         // v32: all manuals live in one Guides folder.
         col.addView(settingsActionRow(R.drawable.ic_book_open, "Guides",
             "How slots, logins, teams and profiles work — "
@@ -1601,7 +1702,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         diagSection.setPadding(dp(16), dp(14), dp(16), 0);
         TextView diagTitle = new TextView(this);
         diagTitle.setText("Diagnostics");
-        diagTitle.setTextColor(Color.WHITE);
+        diagTitle.setTextColor(Theme.TEXT);
         diagTitle.setTextSize(16);
         diagTitle.setTypeface(Typeface.DEFAULT_BOLD);
         diagSection.addView(diagTitle);
@@ -1643,7 +1744,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         diagSection.addView(diagRow);
         TextView probeTitle = new TextView(this);
         probeTitle.setText("Last probe checklist");
-        probeTitle.setTextColor(Color.WHITE);
+        probeTitle.setTextColor(Theme.TEXT);
         probeTitle.setTextSize(14);
         probeTitle.setTypeface(Typeface.DEFAULT_BOLD);
         probeTitle.setPadding(0, dp(16), 0, dp(6));
@@ -1661,13 +1762,208 @@ public class MainActivity extends Activity implements TeamPage.Host {
         probeStatusView.setPadding(dp(12), dp(10), dp(12), dp(10));
         diagSection.addView(probeStatusView);
         devSection.addView(diagSection);
-        devSection.setVisibility(devModeEnabled() ? View.VISIBLE : View.GONE);
+        devSection.setVisibility(Phase7.devDiagnosticsVisible(
+            devModeEnabled()) ? View.VISIBLE : View.GONE);
         col.addView(devSection);
 
         sv.addView(col);
         return sv;
     }
 
+
+
+    // ---------- v42 Phase 4: search / monitor / backup ----------
+
+    private void showGlobalSearch() {
+        LinearLayout col = Ui.sheetColumn(this, "Search everything",
+            "Agents, teams, messages, tasks and files");
+        EditText input = new EditText(this);
+        input.setHint("Type to search…");
+        input.setSingleLine(true);
+        Ui.styleInput(input);
+        col.addView(input);
+        LinearLayout results = new LinearLayout(this);
+        results.setOrientation(LinearLayout.VERTICAL);
+        col.addView(results);
+        android.app.Dialog dialog = Ui.showSheet(this, col);
+        input.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c,
+                    int a, int b, int d) { }
+            @Override public void onTextChanged(CharSequence c,
+                    int a, int b, int d) { }
+            @Override public void afterTextChanged(Editable e) {
+                String q = e.toString().trim();
+                results.removeAllViews();
+                if (q.length() < 2) return;
+                new Thread(() -> {
+                    java.util.List<DataDb.Hit> hits =
+                        DataDb.get(MainActivity.this)
+                            .search(MainActivity.this, q, 40);
+                    runOnUiThread(() -> {
+                        results.removeAllViews();
+                        if (hits.isEmpty()) {
+                            TextView none = new TextView(MainActivity.this);
+                            none.setText("No matches for \u201c" + q + "\u201d");
+                            none.setTextColor(MUTED);
+                            none.setPadding(dp(4), dp(12), dp(4), dp(12));
+                            results.addView(none);
+                            return;
+                        }
+                        for (DataDb.Hit h : hits) {
+                            TextView row = new TextView(MainActivity.this);
+                            row.setText(h.kind + " · " + h.title + "\n"
+                                + h.snippet);
+                            row.setTextColor(Theme.TEXT);
+                            row.setTextSize(14);
+                            row.setLineSpacing(0, 1.3f);
+                            row.setPadding(dp(10), dp(10), dp(10), dp(10));
+                            row.setOnClickListener(v -> {
+                                dialog.dismiss();
+                                openSearchHit(h);
+                            });
+                            results.addView(row);
+                        }
+                    });
+                }).start();
+            }
+        });
+        input.requestFocus();
+    }
+
+    private void openSearchHit(DataDb.Hit h) {
+        try {
+            DataDb.get(this).logActivity("search_open", h.kind);
+            if ("agent".equals(h.kind)) {
+                openSlotNormal(Integer.parseInt(h.ref));
+            } else if ("file".equals(h.kind)) {
+                showPage("downloads");
+            } else if (teamStore.teamById(h.ref) != null) {
+                openTeam(h.ref);
+            } else {
+                showPage("slots");
+            }
+        } catch (Throwable ignored) { showPage("slots"); }
+    }
+
+    private void showMonitor() {
+        new Thread(() -> {
+            DataDb db = DataDb.get(this);
+            String counts = db.countsLine(this);
+            int[] opens = db.activityLast7("app_open");
+            int[] slots = db.activityLast7("slot_open");
+            int[] rounds = db.activityLast7("team_round");
+            StringBuilder usage = new StringBuilder();
+            for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+                if (!store.isNamedAgent(s)) continue;
+                UsageStore.Entry e = UsageStore.get(this, s);
+                usage.append(store.name(s)).append(": ")
+                    .append(e.percentLabel()).append(" used, resets ")
+                    .append(e.reset.isEmpty() ? "unknown" : e.reset)
+                    .append(" · last 7 days ");
+                for (Object[] d : UsageStore.last7Days(e)) {
+                    int p = (Integer) d[1];
+                    usage.append(p < 0 ? "-- " : p + "% ");
+                }
+                usage.append("\n");
+            }
+            String body = counts + "\n\nLast 7 days (oldest → today)\n"
+                + "App opens:  " + barLine(opens) + "\n"
+                + "Agent opens: " + barLine(slots) + "\n"
+                + "Team rounds: " + barLine(rounds) + "\n\n"
+                + "Usage history\n" + usage;
+            runOnUiThread(() -> Ui.builder(this)
+                .setTitle("Monitor")
+                .setMessage(body)
+                .setPositiveButton("Close", null).show());
+        }).start();
+    }
+
+    private static String barLine(int[] days) {
+        StringBuilder sb = new StringBuilder();
+        for (int n : days) {
+            sb.append(n == 0 ? "· " : "▮".repeat(Math.min(8, n)) + n + " ");
+        }
+        return sb.toString().trim();
+    }
+
+    private void exportBackup() {
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/json");
+        i.putExtra(Intent.EXTRA_TITLE, "znode-backup.json");
+        try { startActivityForResult(i, 2002); }
+        catch (Exception e) {
+            shareBackupText();
+        }
+    }
+
+    private void shareBackupText() {
+        try {
+            String json = BackupData.buildExport(this).toString(2);
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("application/json");
+            send.putExtra(Intent.EXTRA_SUBJECT, "znode backup");
+            send.putExtra(Intent.EXTRA_TEXT, json);
+            startActivity(Intent.createChooser(send, "Export backup"));
+        } catch (Throwable t) {
+            TopToast.show(this, "Export failed safely", true);
+        }
+    }
+
+    private void importBackup() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        try { startActivityForResult(i, 2003); }
+        catch (Exception e) {
+            TopToast.show(this, "No file picker available", true);
+        }
+    }
+
+    private void handleBackupResult(int requestCode, Uri uri) {
+        new Thread(() -> {
+            String message;
+            try {
+                if (requestCode == 2002) {
+                    String json = BackupData.buildExport(this).toString(2);
+                    try (java.io.OutputStream out =
+                            getContentResolver().openOutputStream(uri)) {
+                        out.write(json.getBytes(
+                            java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    DataDb.get(this).logActivity("export", "");
+                    message = "Backup exported — teams, tasks and "
+                        + "settings only, no logins.";
+                } else {
+                    StringBuilder sb = new StringBuilder();
+                    try (InputStream in =
+                            getContentResolver().openInputStream(uri)) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            sb.append(new String(buf, 0, n,
+                                java.nio.charset.StandardCharsets.UTF_8));
+                            if (sb.length() > 8 * 1024 * 1024) {
+                                throw new IllegalStateException(
+                                    "backup file too large");
+                            }
+                        }
+                    }
+                    BackupData.ImportResult r = BackupData.importMerge(
+                        this, new JSONObject(sb.toString()));
+                    message = r.summary();
+                }
+            } catch (Throwable t) {
+                message = "Backup step failed safely: " + t.getMessage();
+            }
+            String msg = message;
+            runOnUiThread(() -> {
+                TopToast.show(this, msg, false);
+                try { teamStore.reload(); buildGrid(); }
+                catch (Throwable ignored) { }
+            });
+        }).start();
+    }
 
     // ---------- v33 developer mode ----------
     private boolean devModeEnabled() {
@@ -1678,7 +1974,8 @@ public class MainActivity extends Activity implements TeamPage.Host {
         getSharedPreferences("znode_dev", MODE_PRIVATE).edit()
             .putBoolean("enabled", on).apply();
         if (devSection != null) devSection.setVisibility(
-            on ? View.VISIBLE : View.GONE);
+            Phase7.devDiagnosticsVisible(on)
+                ? View.VISIBLE : View.GONE);
         if (devToggle != null && devToggle.isChecked() != on) {
             devToggleSyncing = true; devToggle.setChecked(on);
             devToggleSyncing = false;
@@ -1716,7 +2013,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         texts.setLayoutParams(new LinearLayout.LayoutParams(0,
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         TextView t = new TextView(this);
-        t.setText("Developer mode"); t.setTextColor(Color.WHITE);
+        t.setText("Developer mode"); t.setTextColor(Theme.TEXT);
         t.setTextSize(16); texts.addView(t);
         TextView d = new TextView(this);
         d.setText("Probe, diagnostics and re-fetch tools. Turn off "
@@ -1744,7 +2041,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         row.setPadding(dp(16), dp(12), dp(16), dp(12));
         TextView t = new TextView(this);
         t.setText("Signing cert SHA-256");
-        t.setTextColor(Color.WHITE);
+        t.setTextColor(Theme.TEXT);
         t.setTextSize(16);
         row.addView(t);
         String fp = UpdateCheck.ownSignerFingerprint(this);
@@ -1939,7 +2236,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         texts.setLayoutParams(new LinearLayout.LayoutParams(0,
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         TextView t = new TextView(this);
-        t.setText("Headless team engine"); t.setTextColor(Color.WHITE);
+        t.setText("Headless team engine"); t.setTextColor(Theme.TEXT);
         t.setTextSize(16); texts.addView(t);
         TextView d = new TextView(this);
         d.setText("On: migrated agents reply in the team room (parallel, "
@@ -1987,6 +2284,23 @@ public class MainActivity extends Activity implements TeamPage.Host {
             + "and roster intro, so members know each other. Ask team, Relay, "
             + "@Mention, or dedicate tasks to an owner. Long-press a team row "
             + "to rename, change members or delete. Stored only on this phone."));
+        list.addView(settingsRow(R.drawable.ic_settings, "App lock, theme & language",
+            "Settings \u2192 Polish & security: optional PIN + "
+            + "fingerprint/face lock, dark/light/system theme, "
+            + "English/\u09ac\u09be\u0982\u09b2\u09be core labels and font size. "
+            + "Theme applies fully after restarting znode."));
+        list.addView(settingsRow(R.drawable.ic_bell, "Notifications & shortcuts",
+            "Team finished/blocked notifications are grouped and "
+            + "quiet-hours aware. Long-press the znode home-screen "
+            + "icon for agent/team shortcuts, or pin them from "
+            + "Settings \u2192 Shortcuts."));
+        list.addView(settingsRow(R.drawable.ic_activity, "Login health & storage",
+            "Settings \u2192 Login health & storage shows profile "
+            + "vs legacy state per agent. Clear caches keeps "
+            + "cookies and logins. Legacy slot screens stay as "
+            + "fallback until every agent is migrated."));
+        list.addView(settingsRow(R.drawable.ic_rotate_cw,
+            "Updates & rollback", Phase7.rollbackNote()));
         list.addView(settingsRow(R.drawable.ic_rotate_cw, "If a slot feels stuck",
             "Use \u22ee menu \u2192 Reload page. If Muse still misbehaves, \u22ee \u2192 Close slot "
             + "frees its memory without deleting the login, then open it again."));
@@ -2019,7 +2333,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         row.addView(iconView);
         TextView titleView = new TextView(this);
         titleView.setText(title);
-        titleView.setTextColor(Color.WHITE);
+        titleView.setTextColor(Theme.TEXT);
         titleView.setTextSize(16);
         titleView.setPadding(dp(14), 0, 0, 0);
         titleView.setLayoutParams(new LinearLayout.LayoutParams(0,
@@ -2049,7 +2363,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
-        b.setTextColor(Color.WHITE);
+        b.setTextColor(Theme.TEXT);
         b.setTextSize(13);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(11));
@@ -2115,6 +2429,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
     }
 
     @Override protected void onPause() {
+        Phase6.noteBackground();
         super.onPause();
         if (teamPage != null) teamPage.onHostPause();
         if (downloadBubble != null) downloadBubble.stop();
@@ -2123,6 +2438,8 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     @Override protected void onResume() {
         super.onResume();
+        Phase6.maybeLock(this);
+        Phase6.refreshShortcuts(this, store, teamStore);
         if (downloadBubble != null) downloadBubble.start();
         try { teamStore.reload(); } catch (Throwable ignored) { }
         try { buildGrid(); } catch (Throwable e) {
@@ -2178,6 +2495,8 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     void openSlot(int slot, String mode, String downloadId) {
         store.markOpened(slot);
+        try { DataDb.get(this).logActivity("slot_open",
+            store.name(slot)); } catch (Throwable ignored) { }
         Intent i = new Intent(this, SlotStore.slotClass(slot));
         i.putExtra("slot", slot);
         if (mode != null) i.putExtra("mode", mode);
@@ -2561,13 +2880,13 @@ public class MainActivity extends Activity implements TeamPage.Host {
             bg.setShape(GradientDrawable.OVAL);
             bg.setColor(SlotStore.PALETTE[i]);
             bg.setStroke(dp(i == picked ? 3 : 1),
-                i == picked ? Color.WHITE : Theme.BORDER);
+                i == picked ? Theme.TEXT : Theme.BORDER);
             dots.get(i).setBackground(ripple(bg));
             dots.get(i).setText(i == picked ? "✓" : "");
             double lum = 0.299 * Color.red(SlotStore.PALETTE[i])
                 + 0.587 * Color.green(SlotStore.PALETTE[i])
                 + 0.114 * Color.blue(SlotStore.PALETTE[i]);
-            dots.get(i).setTextColor(lum > 170 ? Color.rgb(11, 11, 16) : Color.WHITE);
+            dots.get(i).setTextColor(lum > 170 ? Color.rgb(11, 11, 16) : Theme.TEXT);
         }
     }
 
@@ -2576,7 +2895,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         input.setHint(hint);
         input.setText(value);
         input.setSingleLine(true);
-        input.setTextColor(Color.WHITE);
+        input.setTextColor(Theme.TEXT);
         input.setHintTextColor(MUTED);
         input.setTextSize(16);
         GradientDrawable bg = new GradientDrawable();
@@ -2599,7 +2918,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         b.setText(label);
         b.setAllCaps(false);
         b.setTextSize(15);
-        b.setTextColor(Color.WHITE);
+        b.setTextColor(Theme.TEXT);
         if (primary) b.setTypeface(Typeface.DEFAULT_BOLD);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(14));
@@ -2649,6 +2968,12 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if ((requestCode == 2002 || requestCode == 2003)
+                && resultCode == RESULT_OK && data != null
+                && data.getData() != null) {
+            handleBackupResult(requestCode, data.getData());
+            return;
+        }
         if (requestCode != 2001 || resultCode != RESULT_OK || data == null
                 || data.getData() == null || gallerySlot < 1) return;
         Uri uri = data.getData();
@@ -2817,7 +3142,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         TextView titleView = new TextView(this);
         titleView.setText("Your name (shown to your agents)");
-        titleView.setTextColor(Color.WHITE);
+        titleView.setTextColor(Theme.TEXT);
         titleView.setTextSize(16);
         texts.addView(titleView);
         TextView detailView = new TextView(this);
@@ -3050,7 +3375,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         TextView titleView = new TextView(this);
         titleView.setText("Show weekly usage rings");
-        titleView.setTextColor(Color.WHITE);
+        titleView.setTextColor(Theme.TEXT);
         titleView.setTextSize(16);
         texts.addView(titleView);
         TextView detailView = new TextView(this);
@@ -3106,7 +3431,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
         TextView title = new TextView(this);
         title.setText("Weekly usage");
-        title.setTextColor(Color.WHITE);
+        title.setTextColor(Theme.TEXT);
         title.setTextSize(15);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         section.addView(title);
@@ -3169,7 +3494,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         row.addView(l);
         TextView v = new TextView(this);
         v.setText(value);
-        v.setTextColor(Color.WHITE);
+        v.setTextColor(Theme.TEXT);
         v.setTextSize(13);
         v.setTypeface(Typeface.DEFAULT_BOLD);
         row.addView(v);
@@ -3204,7 +3529,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
             TextView val = new TextView(this);
             val.setText(p >= 0 ? p + "%" : "--");
-            val.setTextColor(p >= 0 ? Color.WHITE : MUTED);
+            val.setTextColor(p >= 0 ? Theme.TEXT : MUTED);
             val.setTextSize(10);
             val.setGravity(Gravity.CENTER);
             col.addView(val);

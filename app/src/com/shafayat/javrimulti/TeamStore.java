@@ -141,6 +141,15 @@ public class TeamStore {
                 tmp.delete();
             }
         } catch (Exception ignored) { }
+        // v42: keep SQLite mirror fresh (JSON remains source of
+        // truth; mirror failure never blocks a save).
+        if ("com.shafayat.javrimulti".equals(
+                android.app.Application.getProcessName())) {
+            new Thread(() -> {
+                try { DataDb.get(ctx).syncAll(ctx); }
+                catch (Throwable ignored) { }
+            }).start();
+        }
     }
 
     // ---------- Teams ----------
@@ -211,11 +220,15 @@ public class TeamStore {
         }
         try { root.put("teams", kept); } catch (Exception ignored) { }
         JSONObject job = pendingJob();
-        if (job != null && id.equals(job.optString("teamId"))) {
+        if (job != null && Phase7.deleteTeamDropsJob(
+                id, job.optString("teamId"))) {
             // v30: deleting a team mid-round must stop the waiting
-            // slot, not leave it working on a deleted team's message.
-            int waiting = job.optInt("waitingSlot", 0);
-            if (waiting >= 1 && waiting <= SlotStore.SLOT_COUNT) {
+            // slot, not leave it working on a deleted team's
+            // message. v45: decision extracted to Phase7.
+            int waiting = Phase7.deleteTeamCancelSlot(id,
+                job.optString("teamId"), job.optInt("waitingSlot", 0),
+                SlotStore.SLOT_COUNT);
+            if (waiting >= 1) {
                 writeFile(cancelFile(waiting), "cancel");
                 try { requestFile(waiting).delete(); }
                 catch (Throwable ignored) { }
@@ -365,7 +378,9 @@ public class TeamStore {
             t.put("title", title);
             t.put("details", details);
             t.put("owner", owner);
-            t.put("status", "todo");
+            t.put("status", "queued");
+            t.put("verifyBy", 0);
+            t.put("history", new JSONArray());
             t.put("reply", "");
             t.put("ts", System.currentTimeMillis());
             JSONArray a = tasks(teamId);
@@ -403,6 +418,166 @@ public class TeamStore {
         }
         try { team.put("tasks", a); } catch (Exception ignored) { }
         save();
+    }
+
+
+    // ---------- v43 Phase 5: roles / manager / files / schedule ----------
+
+    public JSONObject teamField(String teamId, String key) {
+        JSONObject t = teamById(teamId);
+        return t == null ? null : t.optJSONObject(key);
+    }
+
+    public void setTeamField(String teamId, String key, Object value) {
+        JSONObject t = teamById(teamId);
+        if (t == null) return;
+        try {
+            if (value == null) t.remove(key); else t.put(key, value);
+            save();
+        } catch (Exception ignored) { }
+    }
+
+    /** Team-specific role/division, e.g. "builder · app". */
+    public String teamRole(String teamId, int slot) {
+        JSONObject roles = teamField(teamId, "roles");
+        return roles == null ? "" : roles.optString(String.valueOf(slot), "");
+    }
+
+    public void setTeamRole(String teamId, int slot, String role) {
+        JSONObject roles = teamField(teamId, "roles");
+        if (roles == null) roles = new JSONObject();
+        try {
+            if (role == null || role.trim().isEmpty())
+                roles.remove(String.valueOf(slot));
+            else roles.put(String.valueOf(slot), role.trim());
+        } catch (Exception ignored) { }
+        setTeamField(teamId, "roles", roles);
+    }
+
+    public int managerSlot(String teamId) {
+        JSONObject t = teamById(teamId);
+        return t == null ? 0 : t.optInt("managerSlot", 0);
+    }
+
+    public void setManagerSlot(String teamId, int slot) {
+        setTeamField(teamId, "managerSlot", slot);
+    }
+
+    public boolean autoForwardFiles(String teamId) {
+        JSONObject t = teamById(teamId);
+        return t != null && t.optBoolean("autoForwardFiles", false);
+    }
+
+    public boolean summaryAfterAsk(String teamId) {
+        JSONObject t = teamById(teamId);
+        return t != null && t.optBoolean("summaryAfterAsk", false);
+    }
+
+    public JSONArray sharedFiles(String teamId) {
+        JSONObject t = teamById(teamId);
+        JSONArray a = t == null ? null : t.optJSONArray("sharedFiles");
+        return a == null ? new JSONArray() : a;
+    }
+
+    public JSONObject addSharedFile(String teamId, String name,
+                                    int fromSlot, String downloadId) {
+        JSONObject t = teamById(teamId);
+        if (t == null) return null;
+        try {
+            JSONObject f = new JSONObject();
+            f.put("id", System.currentTimeMillis() * 1000L
+                + new java.util.Random().nextInt(1000));
+            f.put("name", name == null ? "file" : name);
+            f.put("from", fromSlot);
+            f.put("downloadId", downloadId == null ? "" : downloadId);
+            f.put("ts", System.currentTimeMillis());
+            f.put("forwardedTo", new JSONArray());
+            JSONArray a = sharedFiles(teamId);
+            a.put(f);
+            while (a.length() > 100) a.remove(0);
+            t.put("sharedFiles", a);
+            save();
+            return f;
+        } catch (Exception e) { return null; }
+    }
+
+    public void markFileForwarded(String teamId, long fileId,
+                                  List<Integer> slots) {
+        JSONArray a = sharedFiles(teamId);
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject f = a.optJSONObject(i);
+            if (f == null || f.optLong("id") != fileId) continue;
+            try {
+                JSONArray done = f.optJSONArray("forwardedTo");
+                if (done == null) done = new JSONArray();
+                for (int s : slots) {
+                    boolean has = false;
+                    for (int j = 0; j < done.length(); j++)
+                        if (done.optInt(j) == s) has = true;
+                    if (!has) done.put(s);
+                }
+                f.put("forwardedTo", done);
+            } catch (Exception ignored) { }
+        }
+        setTeamField(teamId, "sharedFiles", a);
+    }
+
+    public JSONArray scheduled(String teamId) {
+        JSONObject t = teamById(teamId);
+        JSONArray a = t == null ? null : t.optJSONArray("scheduled");
+        return a == null ? new JSONArray() : a;
+    }
+
+    public JSONObject addScheduled(String teamId, String text,
+                                   String mode, long atMs) {
+        JSONObject t = teamById(teamId);
+        if (t == null) return null;
+        try {
+            JSONObject j = new JSONObject();
+            j.put("id", System.currentTimeMillis() * 1000L
+                + new java.util.Random().nextInt(1000));
+            j.put("text", text);
+            j.put("mode", mode == null ? "ask" : mode);
+            j.put("at", atMs);
+            j.put("status", "queued");
+            JSONArray a = scheduled(teamId);
+            a.put(j);
+            t.put("scheduled", a);
+            save();
+            return j;
+        } catch (Exception e) { return null; }
+    }
+
+    public void updateScheduled(String teamId, long id, String status) {
+        JSONArray a = scheduled(teamId);
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject j = a.optJSONObject(i);
+            if (j != null && j.optLong("id") == id) {
+                try { j.put("status", status); }
+                catch (Exception ignored) { }
+            }
+        }
+        setTeamField(teamId, "scheduled", a);
+    }
+
+    /** Import Phase 5 fields from a stripped backup team object. */
+    public void importPowerFields(String teamId, JSONObject from) {
+        if (from == null) return;
+        try {
+            JSONObject t = teamById(teamId);
+            if (t == null) return;
+            if (from.optJSONObject("roles") != null)
+                t.put("roles", from.optJSONObject("roles"));
+            if (from.optInt("managerSlot", 0) >= 1)
+                t.put("managerSlot", from.optInt("managerSlot"));
+            t.put("autoForwardFiles",
+                from.optBoolean("autoForwardFiles", false));
+            t.put("summaryAfterAsk",
+                from.optBoolean("summaryAfterAsk", false));
+            if (from.optJSONArray("sharedFiles") != null)
+                t.put("sharedFiles", from.optJSONArray("sharedFiles"));
+            save();
+        } catch (Exception ignored) { }
     }
 
     // ---------- Pending team job ----------

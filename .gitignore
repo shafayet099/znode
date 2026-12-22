@@ -2,9 +2,14 @@
 *.jks
 *.apk
 *.idsig
+local.properties
+.gradle/
 app/build/
+app/build-gradle/
 toolchain/
-# decoded binary assets (source of truth: app/assets-base64/)
+# decoded binary assets (source of truth: *.b64 files)
 app/deps/*.jar
 app/res/drawable-nodpi/*.png
 app/res/mipmap-*/ic_launcher*.png
+gradle/wrapper/gradle-wrapper.jar
+tools/fixtures/deps/*.jar

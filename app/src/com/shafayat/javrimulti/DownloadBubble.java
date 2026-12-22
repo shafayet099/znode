@@ -184,7 +184,7 @@ public final class DownloadBubble {
         title.setText("Downloads");
         title.setTextSize(15);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(Color.WHITE);
+        title.setTextColor(Theme.TEXT);
         panel.addView(title);
 
         ScrollView scroll = new ScrollView(act);
@@ -507,7 +507,7 @@ public final class DownloadBubble {
         name.setText(e.name);
         name.setTextSize(13);
         name.setTypeface(Typeface.DEFAULT_BOLD);
-        name.setTextColor(Color.WHITE);
+        name.setTextColor(Theme.TEXT);
         name.setMaxLines(1);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(name);

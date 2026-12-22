@@ -83,13 +83,17 @@ public class TeamPage {
     private LinearLayout mentionScrollWrap;
     private LinearLayout mentionRow;
     private LinearLayout autoRow;
+    private LinearLayout suggestRow;
+    private final java.util.Map<Integer,String> headlessReplies =
+        new java.util.HashMap<>();
+    private int headlessFailures = 0;
     private TextView modeChip;
     private EditText composer;
     private FrameLayout sendButton;
     private LinearLayout tasksSheetBox;
 
     private String teamId = TeamStore.DEFAULT_TEAM_ID;
-    private String mode = "ask"; // ask | relay | mention
+    private String mode = "ask"; // ask | relay | mention | broadcast
     private final boolean[] selected = new boolean[SlotStore.SLOT_COUNT + 1];
     private int mentionTarget = 1;
     private String searchQuery = "";
@@ -203,7 +207,7 @@ public class TeamPage {
             LinearLayout.LayoutParams.WRAP_CONTENT));
 
         FrameLayout back = new FrameLayout(act);
-        ImageView backIcon = Icons.view(act, R.drawable.ic_arrow_left, Color.WHITE, 22);
+        ImageView backIcon = Icons.view(act, R.drawable.ic_arrow_left, Theme.TEXT, 22);
         FrameLayout.LayoutParams bilp = new FrameLayout.LayoutParams(dp(22), dp(22));
         bilp.gravity = Gravity.CENTER;
         backIcon.setLayoutParams(bilp);
@@ -231,7 +235,7 @@ public class TeamPage {
         headTexts.setPadding(dp(10), 0, dp(6), 0);
         headTexts.setLayoutParams(new LinearLayout.LayoutParams(0,
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        titleView = text("Team Room", 17, true, Color.WHITE);
+        titleView = text("Team Room", 17, true, Theme.TEXT);
         titleView.setMaxLines(1);
         titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         headTexts.addView(titleView);
@@ -326,7 +330,18 @@ public class TeamPage {
         autoRow.setTag(autoScroll);
         col.addView(autoScroll);
 
-        // Member chips: only in @Mention mode (no clutter otherwise).
+        // v43 role-suggestion chips: relevant members for the draft.
+        HorizontalScrollView suggestScroll = new HorizontalScrollView(act);
+        suggestScroll.setHorizontalScrollBarEnabled(false);
+        suggestRow = new LinearLayout(act);
+        suggestRow.setOrientation(LinearLayout.HORIZONTAL);
+        suggestRow.setPadding(0, dp(2), dp(16), dp(6));
+        suggestScroll.addView(suggestRow);
+        suggestScroll.setVisibility(View.GONE);
+        suggestRow.setTag(suggestScroll);
+        col.addView(suggestScroll);
+
+        // Member chips: @Mention pick / Broadcast multi-select.
         HorizontalScrollView hscroll = new HorizontalScrollView(act);
         hscroll.setHorizontalScrollBarEnabled(false);
         mentionRow = new LinearLayout(act);
@@ -361,7 +376,7 @@ public class TeamPage {
 
         composer = new EditText(act);
         composer.setHint("Message team…");
-        composer.setTextColor(Color.WHITE);
+        composer.setTextColor(Theme.TEXT);
         composer.setHintTextColor(Theme.MUTED);
         composer.setTextSize(15);
         composer.setMinLines(1);
@@ -381,6 +396,7 @@ public class TeamPage {
                 saveDraft();
                 refreshSendState();
                 refreshAutocomplete();
+                refreshSuggestions();
             }
         });
         composer.setOnFocusChangeListener((v, hasFocus) -> {
@@ -389,14 +405,14 @@ public class TeamPage {
         row.addView(composer);
 
         sendButton = new FrameLayout(act);
-        ImageView sendIcon = Icons.view(act, R.drawable.ic_arrow_up, Color.WHITE, 22);
+        ImageView sendIcon = Icons.view(act, R.drawable.ic_arrow_up, Theme.ON_ACCENT, 22);
         sendIcon.setTag("icon");
         FrameLayout.LayoutParams siilp = new FrameLayout.LayoutParams(dp(22), dp(22));
         siilp.gravity = Gravity.CENTER;
         sendIcon.setLayoutParams(siilp);
         sendButton.addView(sendIcon);
         sendButton.setContentDescription("Send to team");
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(48), dp(48));
         slp.setMargins(dp(8), 0, 0, 0);
         sendButton.setLayoutParams(slp);
         sendButton.setOnClickListener(v -> startChatJob());
@@ -421,7 +437,7 @@ public class TeamPage {
         sendButton.setBackground(MainActivity.ripple(sbg));
         View sIcon = sendButton.findViewWithTag("icon");
         if (sIcon instanceof ImageView) Icons.tint((ImageView) sIcon,
-            lit ? Color.WHITE : Theme.MUTED);
+            lit ? Theme.TEXT : Theme.MUTED);
         sendButton.setEnabled(enabled);
     }
 
@@ -468,6 +484,13 @@ public class TeamPage {
             "Find a message in this room", () -> searchDialog()));
         items.add(new Ui.MenuItem(R.drawable.ic_list_checks, "Tasks",
             "Team task board", () -> showTasksSheet()));
+        items.add(new Ui.MenuItem(R.drawable.ic_users, "Roles & manager",
+            "Team roles, divisions and manager", () -> showRolesSheet()));
+        items.add(new Ui.MenuItem(R.drawable.ic_folder, "Team files",
+            "Shared files, manual or auto-forward", () -> showFilesSheet()));
+        items.add(new Ui.MenuItem(R.drawable.ic_clock, "Scheduled tasks",
+            "Local reminders; run when znode is open",
+            () -> showScheduledSheet()));
         items.add(new Ui.MenuItem(R.drawable.ic_users, "Team info",
             "Members and their team sessions", () -> showTeamInfo()));
         items.add(new Ui.MenuItem(R.drawable.ic_file_text, "Rename team",
@@ -558,7 +581,7 @@ public class TeamPage {
         stack.setLayoutParams(stlp);
         col.addView(stack);
 
-        TextView name = text(team.teamName(teamId), 19, true, Color.WHITE);
+        TextView name = text(team.teamName(teamId), 19, true, Theme.TEXT);
         name.setGravity(Gravity.CENTER);
         name.setPadding(0, dp(10), 0, 0);
         col.addView(name);
@@ -587,8 +610,11 @@ public class TeamPage {
             texts.setPadding(dp(12), 0, dp(8), 0);
             texts.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            texts.addView(text(store.name(slot), 15, true, Color.WHITE));
-            String role = store.role(slot).trim();
+            texts.addView(text(store.name(slot), 15, true, Theme.TEXT));
+            String role = team.teamRole(teamId, slot).trim();
+            if (role.isEmpty()) role = store.role(slot).trim();
+            if (team.managerSlot(teamId) == slot)
+                role = (role.isEmpty() ? "manager" : role + " · manager");
             long opened = store.lastOpened(slot);
             String status = isRecent(slot) ? "opened recently"
                 : opened > 0 ? "last opened " + DateUtils.getRelativeTimeSpanString(
@@ -666,6 +692,18 @@ public class TeamPage {
                     .setNegativeButton("Later", null).show());
                 linkRow.addView(how);
             }
+            Button roleBtn = smallButton("Role");
+            roleBtn.setOnClickListener(v -> editTeamRole(slot, holder));
+            linkRow.addView(roleBtn);
+            Button mgrBtn = smallButton(
+                team.managerSlot(teamId) == slot ? "Manager ✓" : "Make manager");
+            mgrBtn.setOnClickListener(v -> {
+                team.setManagerSlot(teamId,
+                    team.managerSlot(teamId) == slot ? 0 : slot);
+                if (holder[0] != null) holder[0].dismiss();
+                showTeamInfo();
+            });
+            linkRow.addView(mgrBtn);
             col.addView(linkScroll);
         }
         if (memberCount() == 0) {
@@ -754,6 +792,7 @@ public class TeamPage {
         refreshTasks();
         refreshStatus();
         refreshSendState();
+        checkScheduled();
     }
 
     private JSONObject jobForThisTeam() {
@@ -820,7 +859,7 @@ public class TeamPage {
         JSONArray tasks = team.tasks(teamId);
         for (int i = 0; i < tasks.length(); i++) {
             JSONObject t = tasks.optJSONObject(i);
-            if (t != null && !"done".equals(t.optString("status", "todo"))) n++;
+            if (t != null && TeamPower.taskOpen(t.optString("status", "queued"))) n++;
         }
         return n;
     }
@@ -840,6 +879,7 @@ public class TeamPage {
     private String modeLabel() {
         if ("relay".equals(mode)) return "Relay";
         if ("mention".equals(mode)) return "@Mention";
+        if ("broadcast".equals(mode)) return "Broadcast";
         return "Ask team";
     }
 
@@ -847,7 +887,8 @@ public class TeamPage {
         if (modeChip != null) modeChip.setText(modeLabel());
         if (mentionScrollWrap != null) {
             mentionScrollWrap.setVisibility(
-                "mention".equals(mode) ? View.VISIBLE : View.GONE);
+                ("mention".equals(mode) || "broadcast".equals(mode))
+                    ? View.VISIBLE : View.GONE);
         }
     }
 
@@ -859,9 +900,11 @@ public class TeamPage {
                 + "the previous replies."},
             {"mention", "@Mention", "Only the member you pick is asked. "
                 + "Tip: type @ in the message too."},
+            {"broadcast", "Broadcast", "Pick agents below; each gets "
+                + "the same message, results shown per agent."},
         };
         int[] icons = {R.drawable.ic_users, R.drawable.ic_rotate_cw,
-            R.drawable.ic_at_sign};
+            R.drawable.ic_at_sign, R.drawable.ic_send};
         LinearLayout col = Ui.sheetColumn(act, "How should the team reply?",
             null);
         LinearLayout list = new LinearLayout(act);
@@ -894,7 +937,337 @@ public class TeamPage {
             row.setLayoutParams(lp);
             list.addView(row);
         }
+        // v43 toggles: manager summary + auto-forward files.
+        list.addView(toggleRow("Manager summary after Ask",
+            team.summaryAfterAsk(teamId), on -> {
+                team.setTeamField(teamId, "summaryAfterAsk", on);
+                TopToast.show(act, on
+                    ? "Manager will summarise Ask/Broadcast rounds"
+                    : "Manager summary off", false);
+            }));
+        list.addView(toggleRow("Auto-forward shared files",
+            team.autoForwardFiles(teamId), on -> {
+                team.setTeamField(teamId, "autoForwardFiles", on);
+                TopToast.show(act, on
+                    ? "Shared files auto-forward (announced in room)"
+                    : "Shared files forward only when you tap", false);
+            }));
         holder[0] = Ui.showSheet(act, col);
+    }
+
+    private interface TogglePick { void picked(boolean on); }
+
+    private View toggleRow(String label, boolean on, TogglePick cb) {
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(12), dp(14), dp(12));
+        row.setBackground(Ui.rounded(act, Theme.CARD, 18, Theme.BORDER));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, dp(10));
+        row.setLayoutParams(lp);
+        TextView t = text(label, 14, true, Theme.TEXT);
+        t.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(t);
+        android.widget.Switch sw = new android.widget.Switch(act);
+        sw.setChecked(on);
+        sw.setOnCheckedChangeListener((v, checked) -> cb.picked(checked));
+        row.addView(sw);
+        return row;
+    }
+
+
+    // ---------- v43 Phase 5: suggestions / roles / files / schedule ----------
+
+    private java.util.Map<Integer,String> roleMap() {
+        java.util.Map<Integer,String> out = new java.util.LinkedHashMap<>();
+        for (int s : namedMembers()) {
+            String r = team.teamRole(teamId, s).trim();
+            if (r.isEmpty()) r = store.role(s).trim();
+            out.put(s, r);
+        }
+        return out;
+    }
+
+    private void refreshSuggestions() {
+        if (suggestRow == null || composer == null) return;
+        suggestRow.removeAllViews();
+        List<Integer> hits = TeamPower.suggestSlots(
+            composer.getText().toString(), roleMap());
+        Object wrap = suggestRow.getTag();
+        if (wrap instanceof View)
+            ((View) wrap).setVisibility(
+                hits.isEmpty() ? View.GONE : View.VISIBLE);
+        for (int slot : hits) {
+            final int s = slot;
+            TextView chip = text("Suggested: @" + memberLabel(s)
+                + " (" + roleMap().get(s) + ")", 12, true,
+                Theme.ACCENT_LIGHT);
+            chip.setPadding(dp(12), dp(7), dp(12), dp(7));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(18));
+            bg.setColor(Theme.CARD);
+            bg.setStroke(dp(1), Theme.ACCENT);
+            chip.setBackground(MainActivity.ripple(bg));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            chip.setLayoutParams(lp);
+            chip.setOnClickListener(v -> {
+                mentionTarget = s;
+                mode = "mention";
+                refreshModeChip();
+                refreshMentionChips();
+                TopToast.show(act, "Only " + store.name(s)
+                    + " will be asked", false);
+            });
+            suggestRow.addView(chip);
+        }
+    }
+
+    private void editTeamRole(int slot, AlertDialog[] holder) {
+        EditText input = new EditText(act);
+        input.setHint("Role / division, e.g. builder · app");
+        input.setSingleLine(true);
+        input.setText(team.teamRole(teamId, slot));
+        Ui.styleInput(input);
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(8), dp(20), 0);
+        col.addView(input);
+        Ui.builder(act)
+            .setTitle(store.name(slot) + "'s team role")
+            .setMessage("Used in the team charter and role "
+                + "suggestions. Empty clears it.")
+            .setView(col)
+            .setPositiveButton("Save", (d, w) -> {
+                team.setTeamRole(teamId, slot,
+                    input.getText().toString());
+                if (holder != null && holder[0] != null)
+                    holder[0].dismiss();
+                showTeamInfo();
+            })
+            .setNegativeButton("Cancel", null).show();
+    }
+
+    private void showRolesSheet() {
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        for (int s : namedMembers()) {
+            final int slot = s;
+            String role = roleMap().get(s);
+            items.add(new Ui.MenuItem(R.drawable.ic_users,
+                store.name(s) + (team.managerSlot(teamId) == s
+                    ? " · manager" : ""),
+                role == null || role.isEmpty() ? "No team role — tap to set"
+                    : role,
+                () -> editTeamRole(slot, null)));
+        }
+        items.add(new Ui.MenuItem(R.drawable.ic_check,
+            "Manager summary after Ask: "
+                + (team.summaryAfterAsk(teamId) ? "on" : "off"),
+            "Manager compares replies and summarises", () -> {
+                team.setTeamField(teamId, "summaryAfterAsk",
+                    !team.summaryAfterAsk(teamId));
+                showRolesSheet();
+            }));
+        Ui.menuSheet(act, "Roles & manager",
+            "Tap a member to set role/division. Make manager in "
+                + "Team info.", items);
+    }
+
+    private void showFilesSheet() {
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(16), dp(12), dp(16), dp(16));
+        col.addView(text("Shared team files live in Downloads/znode. "
+            + "Forward tells teammates about a file; auto-forward is "
+            + (team.autoForwardFiles(teamId) ? "ON (announced)."
+                : "off — you tap Forward."),
+            13, false, Theme.MUTED));
+        JSONArray files = team.sharedFiles(teamId);
+        if (files.length() == 0) {
+            col.addView(text("\nNo shared files yet. Add a recent "
+                + "download below.", 13, false, Theme.MUTED));
+        }
+        for (int i = files.length() - 1; i >= 0; i--) {
+            JSONObject f = files.optJSONObject(i);
+            if (f == null) continue;
+            final long fid = f.optLong("id");
+            final String fname = f.optString("name", "file");
+            final int from = f.optInt("from", 0);
+            LinearLayout row = new LinearLayout(act);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(8), 0, dp(8));
+            TextView label = text("📎 " + fname + "\nfrom "
+                + (from >= 1 ? store.name(from) : store.ownerLabel())
+                + " · forwarded to "
+                + (f.optJSONArray("forwardedTo") == null ? 0
+                    : f.optJSONArray("forwardedTo").length()),
+                13, false, Theme.TEXT);
+            label.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(label);
+            Button fwd = smallButton("Forward");
+            fwd.setOnClickListener(v -> forwardFile(fid, fname, from, false));
+            row.addView(fwd);
+            col.addView(row);
+        }
+        col.addView(text("\nAdd a recent download:", 13, true, Theme.TEXT));
+        int shown = 0;
+        for (Downloads.Entry e : Downloads.list(act)) {
+            if (!"done".equals(e.status) || shown >= 8) continue;
+            shown++;
+            final Downloads.Entry entry = e;
+            Button add = smallButton("Share " + e.name);
+            add.setOnClickListener(v -> {
+                JSONObject f = team.addSharedFile(teamId, entry.name,
+                    entry.slot, entry.id);
+                team.addTimeline(teamId, -1, "📎 Shared file: "
+                    + entry.name);
+                if (f != null && team.autoForwardFiles(teamId)) {
+                    forwardFile(f.optLong("id"), entry.name,
+                        entry.slot, true);
+                } else {
+                    TopToast.show(act, "Shared. Tap Forward in "
+                        + "Team files to tell teammates.", false);
+                    refreshAll();
+                }
+            });
+            col.addView(add);
+        }
+        if (shown == 0) col.addView(text("No finished downloads yet.",
+            13, false, Theme.MUTED));
+        ScrollView scroll = new ScrollView(act);
+        scroll.addView(col);
+        Ui.builder(act).setTitle("Team files — " + team.teamName(teamId))
+            .setView(scroll).setPositiveButton("Done", null).show();
+    }
+
+    private void forwardFile(long fileId, String fileName, int from,
+                             boolean auto) {
+        if (team.pendingJob() != null) {
+            TopToast.show(act, "A team job is already running.", false);
+            return;
+        }
+        List<Integer> targets = TeamPower.forwardTargets(
+            namedMembers(), from);
+        if (targets.isEmpty()) {
+            TopToast.show(act, "No teammates to forward to.", false);
+            return;
+        }
+        String msg = TeamPower.fileForwardMessage(team.teamName(teamId),
+            fileName, from >= 1 ? store.name(from) : "", auto);
+        team.addTimeline(teamId, -1, (auto ? "📎 Auto-forwarded: "
+            : "📎 Forwarded: ") + fileName + " to "
+            + targets.size() + " teammate(s)");
+        team.markFileForwarded(teamId, fileId, targets);
+        startJob("broadcast", targets, msg, -1L);
+    }
+
+    private void showScheduledSheet() {
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(16), dp(12), dp(16), dp(16));
+        col.addView(text("Scheduled team tasks are local to this "
+            + "phone. They run when znode is open — if the phone is "
+            + "off or Android kills znode, they wait and say so.",
+            13, false, Theme.MUTED));
+        JSONArray jobs = team.scheduled(teamId);
+        if (jobs.length() == 0)
+            col.addView(text("\nNone scheduled.", 13, false, Theme.MUTED));
+        for (int i = jobs.length() - 1; i >= 0; i--) {
+            JSONObject j = jobs.optJSONObject(i);
+            if (j == null) continue;
+            final long jid = j.optLong("id");
+            LinearLayout row = new LinearLayout(act);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(8), 0, dp(8));
+            TextView label = text("⏰ " + j.optString("text") + "\n"
+                + j.optString("status", "queued") + " · "
+                + TeamPower.scheduledLabel(j.optLong("at"),
+                    System.currentTimeMillis()),
+                13, false, Theme.TEXT);
+            label.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(label);
+            Button cancel = smallButton("Cancel");
+            cancel.setOnClickListener(v -> {
+                team.updateScheduled(teamId, jid, "cancelled");
+                TopToast.show(act, "Scheduled task cancelled", false);
+            });
+            row.addView(cancel);
+            col.addView(row);
+        }
+        Button add = bigButton("Schedule a task", Theme.ACCENT_SOFT);
+        add.setOnClickListener(v -> newScheduledDialog());
+        col.addView(add);
+        ScrollView scroll = new ScrollView(act);
+        scroll.addView(col);
+        Ui.builder(act)
+            .setTitle("Scheduled — " + team.teamName(teamId))
+            .setView(scroll).setPositiveButton("Done", null).show();
+    }
+
+    private void newScheduledDialog() {
+        EditText input = new EditText(act);
+        input.setHint("Message for the team…");
+        Ui.styleInput(input);
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(8), dp(20), 0);
+        col.addView(input);
+        String[] delays = {"In 10 minutes", "In 1 hour", "Tomorrow"};
+        long[] delayMs = {10 * 60000L, 3600000L, 24 * 3600000L};
+        Ui.builder(act).setTitle("Schedule team task")
+            .setMessage("Runs when znode is open at/after that time.")
+            .setView(col)
+            .setPositiveButton("Choose time", (d, w) -> {
+                String textNow = input.getText().toString().trim();
+                if (textNow.isEmpty()) {
+                    TopToast.show(act, "Write the task first", false);
+                    return;
+                }
+                java.util.List<Ui.MenuItem> items =
+                    new java.util.ArrayList<>();
+                for (int i = 0; i < delays.length; i++) {
+                    final long at = System.currentTimeMillis() + delayMs[i];
+                    items.add(new Ui.MenuItem(R.drawable.ic_clock,
+                        delays[i], null, () -> {
+                            team.addScheduled(teamId, textNow, mode, at);
+                            TopToast.show(act, "Scheduled — runs "
+                                + "when znode is open", false);
+                        }));
+                }
+                Ui.menuSheet(act, "When?", null, items);
+            })
+            .setNegativeButton("Cancel", null).show();
+    }
+
+    /** Due scheduled tasks run once, only while the room is open. */
+    private void checkScheduled() {
+        if (team.pendingJob() != null) return;
+        JSONArray jobs = team.scheduled(teamId);
+        for (int i = 0; i < jobs.length(); i++) {
+            JSONObject j = jobs.optJSONObject(i);
+            if (j == null) continue;
+            if (!TeamPower.scheduledDue(j.optLong("at"),
+                    System.currentTimeMillis(),
+                    j.optString("status", "queued"))) continue;
+            team.updateScheduled(teamId, j.optLong("id"), "done");
+            String textNow = j.optString("text", "");
+            team.addTimeline(teamId, 0, "⏰ " + textNow);
+            List<Integer> queue = namedMembers();
+            if (!queue.isEmpty()) {
+                startJob(j.optString("mode", "ask"), queue, textNow, -1L);
+            }
+            return;
+        }
     }
 
     private void refreshMentionChips() {
@@ -908,7 +1281,8 @@ public class TeamPage {
         mentionRow.removeAllViews();
         for (int s : namedMembers()) {
             final int slot = s;
-            boolean on = mentionTarget == slot;
+            boolean on = "broadcast".equals(mode)
+                ? selected[slot] : mentionTarget == slot;
             LinearLayout chip = new LinearLayout(act);
             chip.setOrientation(LinearLayout.HORIZONTAL);
             chip.setGravity(Gravity.CENTER_VERTICAL);
@@ -929,12 +1303,13 @@ public class TeamPage {
             avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(30), dp(30)));
             chip.addView(avatar);
             TextView name = text("@" + memberLabel(slot), 13, on,
-                on ? Color.WHITE : Theme.MUTED);
+                on ? Theme.TEXT : Theme.MUTED);
             name.setMaxLines(1);
             name.setPadding(dp(7), 0, 0, 0);
             chip.addView(name);
             chip.setOnClickListener(v -> {
-                mentionTarget = slot;
+                if ("broadcast".equals(mode)) selected[slot] = !selected[slot];
+                else mentionTarget = slot;
                 refreshMentionChips();
             });
             chip.setOnLongClickListener(v -> {
@@ -999,7 +1374,7 @@ public class TeamPage {
             avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(28), dp(28)));
             chip.addView(avatar);
             TextView label = text("@" + memberLabel(slot), 13, true,
-                Color.WHITE);
+                Theme.TEXT);
             label.setPadding(dp(7), 0, 0, 0);
             chip.addView(label);
             chip.setOnClickListener(v -> {
@@ -1122,7 +1497,7 @@ public class TeamPage {
         logo.setLayoutParams(new LinearLayout.LayoutParams(dp(72), dp(72)));
         col.addView(logo);
 
-        TextView title = text(displayTeamName(), 18, true, Color.WHITE);
+        TextView title = text(displayTeamName(), 18, true, Theme.TEXT);
         title.setGravity(Gravity.CENTER);
         title.setPadding(0, dp(14), 0, 0);
         col.addView(title);
@@ -1202,6 +1577,22 @@ public class TeamPage {
         String reaction = e.optString("reaction", "");
         if (from == -1) {
             View pill = centerPill(body);
+            // v42 approval tap-through: a blocked/failed member card
+            // opens that agent (approve there; Back returns here).
+            // Long-press still gives retry-one / retry-team.
+            int blockedSlot = failedSlotFromBody(body);
+            boolean blocked = blockedSlot >= 1
+                && (body.contains("did not reply")
+                    || body.contains("needs approval")
+                    || body.contains("waiting approval"));
+            if (blocked) {
+                pill.setOnClickListener(v -> {
+                    try { DataDb.get(act).logActivity(
+                        "approval_open", store.name(blockedSlot)); }
+                    catch (Throwable ignored) { }
+                    host.openSlotNormal(blockedSlot);
+                });
+            }
             pill.setOnLongClickListener(v -> {
                 messageMenu(index, e);
                 return true;
@@ -1248,7 +1639,7 @@ public class TeamPage {
             col.addView(who);
         }
 
-        TextView bubble = text(body, 14, false, Color.WHITE);
+        TextView bubble = text(body, 14, false, mine ? Theme.ON_ACCENT : Theme.TEXT);
         bubble.setMaxWidth(bubbleMaxWidth());
         bubble.setPadding(dp(13), dp(9), dp(13), dp(9));
         GradientDrawable bg = new GradientDrawable();
@@ -1366,6 +1757,10 @@ public class TeamPage {
         if (failed) {
             int failedSlot = failedSlotFromBody(body);
             if (failedSlot >= 1) {
+                items.add(new Ui.MenuItem(R.drawable.ic_message_circle,
+                    "Open " + store.name(failedSlot)
+                        + " (approve / check)", null,
+                    () -> host.openSlotNormal(failedSlot)));
                 items.add(new Ui.MenuItem(R.drawable.ic_rotate_cw,
                     "Retry " + store.name(failedSlot) + " only", null,
                     () -> retryMember(failedSlot)));
@@ -1503,7 +1898,7 @@ public class TeamPage {
     private View taskCard(JSONObject t) {
         long id = t.optLong("id");
         int owner = t.optInt("owner", 0);
-        String status = t.optString("status", "todo");
+        String status = TeamPower.normalizeTaskStatus(t.optString("status", "queued"));
 
         LinearLayout card = new LinearLayout(act);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -1532,23 +1927,27 @@ public class TeamPage {
         titles.setPadding(dp(10), 0, dp(8), 0);
         titles.setLayoutParams(new LinearLayout.LayoutParams(0,
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        titles.addView(text(t.optString("title", "Task"), 15, true, Color.WHITE));
+        titles.addView(text(t.optString("title", "Task"), 15, true, Theme.TEXT));
         // v30: owner removed/reset since the task was created.
         titles.addView(text("Owner: " + store.name(owner)
             + (isMember(owner) ? ""
                 : " (no longer in this team — reassign via More)"),
             12, false, Theme.MUTED));
+        int verifyBy = t.optInt("verifyBy", 0);
+        if (verifyBy >= 1) titles.addView(text("Verify by: "
+            + store.name(verifyBy), 12, false, Theme.ACCENT_LIGHT));
         head.addView(titles);
         TextView pillView = text(statusLabel(status), 11, true,
-            "todo".equals(status) ? Theme.MUTED : Color.WHITE);
+            "queued".equals(status) ? Theme.MUTED : Theme.TEXT);
         pillView.setGravity(Gravity.CENTER);
         pillView.setPadding(dp(10), dp(4), dp(10), dp(4));
         GradientDrawable pbg = new GradientDrawable();
         pbg.setCornerRadius(dp(12));
         pbg.setColor("done".equals(status) ? Theme.ACCENT
-            : "doing".equals(status) ? Theme.CARD_TOP : Theme.INPUT);
+            : "blocked".equals(status) ? Color.rgb(120, 50, 50)
+            : Theme.CARD_TOP);
         if (!"done".equals(status)) pbg.setStroke(dp(1),
-            "doing".equals(status) ? Theme.ACCENT : Theme.BORDER);
+            "working".equals(status) ? Theme.ACCENT : Theme.BORDER);
         pillView.setBackground(pbg);
         head.addView(pillView);
         card.addView(head);
@@ -1562,7 +1961,7 @@ public class TeamPage {
         String reply = t.optString("reply", "");
         if (!reply.isEmpty()) {
             TextView r = text("Reply from " + store.name(owner) + ":\n" + reply,
-                13, false, Color.WHITE);
+                13, false, Theme.TEXT);
             r.setPadding(0, dp(8), 0, 0);
             card.addView(r);
         }
@@ -1574,11 +1973,12 @@ public class TeamPage {
         send.setOnClickListener(v -> sendTaskToOwner(id));
         actions.addView(send);
         Button cycle = smallButton(status.equals("done") ? "Reopen"
-            : status.equals("doing") ? "Mark done" : "Start doing");
+            : status.equals("working") ? "Mark done"
+            : status.equals("blocked") ? "Resume"
+            : status.equals("verify") ? "Verified ✓" : "Start working");
         cycle.setOnClickListener(v -> {
-            String next = status.equals("done") ? "todo"
-                : status.equals("doing") ? "done" : "doing";
-            team.updateTask(teamId, id, "status", next);
+            team.updateTask(teamId, id, "status",
+                TeamPower.nextTaskStatus(status));
             refreshTasks();
         });
         actions.addView(cycle);
@@ -1590,19 +1990,33 @@ public class TeamPage {
     }
 
     private String statusLabel(String status) {
-        if ("doing".equals(status)) return "● Doing";
-        if ("done".equals(status)) return "✓ Done";
-        return "○ To do";
+        return TeamPower.taskStatusLabel(status);
     }
 
     private void taskMenu(long id, int owner) {
         java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
-        items.add(new Ui.MenuItem(R.drawable.ic_users, "Reassign owner",
-            "Give this task to another member",
+        items.add(new Ui.MenuItem(R.drawable.ic_users, "Transfer owner",
+            "Give this task to another member (history kept)",
             () -> pickOwner(slot -> {
+                JSONObject t = team.taskById(teamId, id);
                 team.updateTask(teamId, id, "owner", slot);
+                team.addTimeline(teamId, -1, "Task transferred: "
+                    + (t == null ? "" : t.optString("title"))
+                    + " → " + store.name(slot));
                 refreshTasks();
             })));
+        items.add(new Ui.MenuItem(R.drawable.ic_check, "Verify by…",
+            "Another member checks the result",
+            () -> pickOwner(slot -> {
+                team.updateTask(teamId, id, "verifyBy", slot);
+                team.updateTask(teamId, id, "status", "verify");
+                refreshTasks();
+            })));
+        items.add(new Ui.MenuItem(R.drawable.ic_clock, "Mark blocked",
+            "Waiting on something; resume from the card", () -> {
+                team.updateTask(teamId, id, "status", "blocked");
+                refreshTasks();
+            }));
         items.add(new Ui.MenuItem(R.drawable.ic_external_link,
             "Open owner's slot", store.name(owner),
             () -> host.openSlotNormal(owner)));
@@ -1703,6 +2117,15 @@ public class TeamPage {
             queue.add(mentioned);
         } else if ("mention".equals(mode)) {
             if (isMember(mentionTarget)) queue.add(mentionTarget);
+        } else if ("broadcast".equals(mode)) {
+            java.util.Set<Integer> picked = new java.util.HashSet<>();
+            for (int s : namedMembers()) if (selected[s]) picked.add(s);
+            queue.addAll(TeamPower.broadcastQueue(namedMembers(), picked));
+            if (queue.isEmpty()) {
+                TopToast.show(act, "Pick at least one agent for "
+                    + "Broadcast (chips above).", true);
+                return;
+            }
         } else {
             // Ask/Relay: all members (selection kept for retry paths).
             for (int s : namedMembers()) queue.add(s);
@@ -1771,7 +2194,7 @@ public class TeamPage {
             + "\nPlease do this task (or report your plan/progress) and reply "
             + "here with the result. Your reply will be attached to the task "
             + "in znode.";
-        team.updateTask(teamId, taskId, "status", "doing");
+        team.updateTask(teamId, taskId, "status", "working");
         team.addTimeline(teamId, -1, "Task sent to " + store.name(owner)
             + ": " + t.optString("title"));
         List<Integer> queue = new ArrayList<>();
@@ -1781,6 +2204,8 @@ public class TeamPage {
 
     private void startJob(String jobMode, List<Integer> queue, String userText,
                           long taskId) {
+        try { DataDb.get(act).logActivity("team_round", jobMode); }
+        catch (Throwable ignored) { }
         // v35 identity guard preflight: a known swapped profile
         // must not answer under the wrong name. Dev mode overrides.
         boolean devOverride = act.getSharedPreferences("znode_dev",
@@ -1865,6 +2290,7 @@ public class TeamPage {
         String jobTeam = job.optString("teamId", teamId);
         if (queue == null || index >= queue.length()) {
             team.setPendingJob(null);
+            finishRound(jobTeam, job);
             // No "round finished" system spam in a normal chat; the
             // replies + ticks already show completion.
             refreshAll();
@@ -1949,6 +2375,7 @@ public class TeamPage {
         String jobTeam = job.optString("teamId", teamId);
         boolean relay = "relay".equals(job.optString("mode"));
         headlessPhases.clear(); headlessIntro.clear();
+        headlessReplies.clear(); headlessFailures = 0;
         headlessDone = 0; headlessTotal = queue.size();
         if (headless == null) headless = new HeadlessTeamEngine(act);
         final List<Integer> order = new ArrayList<>(queue);
@@ -2001,6 +2428,7 @@ public class TeamPage {
                         TeamLinkStore.setCharterSent(act, jobTeam, slot,
                             team.teamName(jobTeam));
                     }
+                    headlessReplies.put(slot, reply.trim());
                     team.addTimeline(jobTeam, slot, reply.trim());
                     if (taskId > 0) team.updateTask(jobTeam, taskId,
                         "reply", reply.trim());
@@ -2016,8 +2444,13 @@ public class TeamPage {
                         } catch (Throwable ignored) { }
                     }
                 } else {
+                    headlessFailures++;
                     Diagnostics.log("team headless slot" + slot
                         + " failed: " + reason);
+                    Phase6.notifyTeam(act, jobTeam,
+                        team.teamName(jobTeam),
+                        store.name(slot) + " needs you — open znode.",
+                        true);
                     team.addTimeline(jobTeam, -1, "⚠️ " + store.name(slot)
                         + " did not reply"
                         + (reason == null || reason.isEmpty() ? "."
@@ -2032,6 +2465,7 @@ public class TeamPage {
                 } else if (headlessDone >= headlessTotal) {
                     team.setPendingJob(null);
                     headlessPhases.clear();
+                    finishRound(jobTeam, job);
                     refreshAll(); host.onTeamDataChanged();
                 }
             }
@@ -2109,6 +2543,18 @@ public class TeamPage {
             } else {
                 sb.append(". Your teammates: ").append(mates);
             }
+            java.util.Map<Integer,String> names =
+                new java.util.LinkedHashMap<>();
+            java.util.Map<Integer,String> roles =
+                new java.util.LinkedHashMap<>();
+            for (int s : team.membersOf(jobTeam)) {
+                if (!store.isNamedAgent(s)) continue;
+                names.put(s, store.name(s));
+                String r = team.teamRole(jobTeam, s).trim();
+                roles.put(s, r.isEmpty() ? store.role(s).trim() : r);
+            }
+            sb.append(". ").append(TeamPower.charterRoles(names, roles,
+                team.managerSlot(jobTeam)));
             String owner = store.ownerName();
             sb.append(owner.isEmpty()
                 ? ". The team owner talks to this team in its own room; "
@@ -2128,6 +2574,77 @@ public class TeamPage {
             sb.append("\nBuild on your teammates' replies; don't repeat them.");
         }
         return sb.toString();
+    }
+
+
+    /** v43: broadcast per-agent result line + optional manager
+     *  summary/compare after Ask/Broadcast (never loops). */
+    private void finishRound(String jobTeam, JSONObject job) {
+        try {
+            // v44: grouped notification (quiet-hours aware).
+            if (!job.optBoolean("summaryJob", false)) {
+                Phase6.notifyTeam(act, jobTeam, team.teamName(jobTeam),
+                    "Team round finished — open znode to read replies.",
+                    false);
+            }
+            String modeNow = job.optString("mode", "");
+            if ("broadcast".equals(modeNow)) {
+                JSONArray q = job.optJSONArray("queue");
+                int total = q == null ? 0 : q.length();
+                int got = headlessReplies.size();
+                JSONObject reps = job.optJSONObject("replies");
+                if (reps != null) got = Math.max(got, reps.length());
+                team.addTimeline(jobTeam, -1, "Broadcast finished: "
+                    + got + "/" + total + " replied.");
+            }
+            if (job.optBoolean("summaryJob", false)) return;
+            if (!("ask".equals(modeNow) || "broadcast".equals(modeNow)))
+                return;
+            if (!team.summaryAfterAsk(jobTeam)) return;
+            int manager = team.managerSlot(jobTeam);
+            if (manager < 1 || !team.membersOf(jobTeam).contains(manager)
+                    || !store.isNamedAgent(manager)) return;
+            java.util.Map<String,String> byName =
+                new java.util.LinkedHashMap<>();
+            for (java.util.Map.Entry<Integer,String> e
+                    : headlessReplies.entrySet()) {
+                byName.put(store.name(e.getKey()), e.getValue());
+            }
+            JSONObject reps = job.optJSONObject("replies");
+            if (reps != null) {
+                java.util.Iterator<String> it = reps.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    try {
+                        byName.put(store.name(Integer.parseInt(k)),
+                            reps.optString(k));
+                    } catch (Throwable ignored) { }
+                }
+            }
+            if (byName.size() < 2) return;
+            String prompt = TeamPower.summaryPrompt(
+                team.teamName(jobTeam), job.optString("userText"), byName);
+            team.addTimeline(jobTeam, -1, "Manager summary requested from "
+                + store.name(manager) + "…");
+            List<Integer> queue = new ArrayList<>();
+            queue.add(manager);
+            // startJob is for current team; summary only in-room.
+            if (jobTeam.equals(teamId)) {
+                startSummaryJob(queue, prompt);
+            }
+        } catch (Throwable t) {
+            Diagnostics.log("finishRound failed: " + t);
+        }
+    }
+
+    private void startSummaryJob(List<Integer> queue, String prompt) {
+        // Reuse startJob but flag the job so it cannot summarise itself.
+        startJob("mention", queue, prompt, -1L);
+        JSONObject job = team.pendingJob();
+        if (job != null) {
+            try { job.put("summaryJob", true); team.setPendingJob(job); }
+            catch (Throwable ignored) { }
+        }
     }
 
     private void jobNext(JSONObject job, String replyForRelay) {
@@ -2164,11 +2681,16 @@ public class TeamPage {
             return;
         }
         String jobTeam = job.optString("teamId", teamId);
+        // v45: live vs orphaned-after-process-death decision in
+        // Phase7 (fixture-tested); orphan is never resent.
+        if ("live".equals(Phase7.processDeathAction(
+                job.optString("engine"),
+                headless != null && headless.isRunning(),
+                headless != null && job.optString("jobId")
+                    .equals(headless.jobId())))) {
+            refreshAll(); return; // live round, callbacks drive it
+        }
         if ("headless".equals(job.optString("engine"))) {
-            if (headless != null && headless.isRunning()
-                    && job.optString("jobId").equals(headless.jobId())) {
-                refreshAll(); return; // live round, callbacks drive it
-            }
             // Process died / app restarted mid-round: honest, no resend.
             Diagnostics.log("team headless job orphaned; cleared");
             team.addTimeline(jobTeam, -1, "⚠️ The team round was "
@@ -2248,10 +2770,19 @@ public class TeamPage {
                     team.teamName(jobTeam));
             }
             team.addTimeline(jobTeam, waiting, reply.trim());
+            try {
+                JSONObject reps = job.optJSONObject("replies");
+                if (reps == null) reps = new JSONObject();
+                reps.put(String.valueOf(waiting), reply.trim());
+                job.put("replies", reps);
+                team.setPendingJob(job);
+            } catch (Throwable ignored) { }
             if (taskId > 0) team.updateTask(jobTeam, taskId, "reply", reply.trim());
             if (!reason.isEmpty()) team.addTimeline(jobTeam, -1, "ℹ️ " + reason);
         } else {
             Diagnostics.log("team job slot" + waiting + " failed: " + reason);
+            Phase6.notifyTeam(act, jobTeam, team.teamName(jobTeam),
+                store.name(waiting) + " needs you — open znode.", true);
             team.addTimeline(jobTeam, -1, "⚠️ " + store.name(waiting)
                 + " did not reply"
                 + (reason.isEmpty() ? "." : ": " + reason)
@@ -2387,7 +2918,7 @@ public class TeamPage {
         Button b = new Button(act);
         b.setText(label);
         b.setAllCaps(false);
-        b.setTextColor(Color.WHITE);
+        b.setTextColor(Theme.TEXT);
         b.setTextSize(15);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         GradientDrawable bg = new GradientDrawable();
@@ -2402,7 +2933,7 @@ public class TeamPage {
         Button b = new Button(act);
         b.setText(label);
         b.setAllCaps(false);
-        b.setTextColor(Color.WHITE);
+        b.setTextColor(Theme.TEXT);
         b.setTextSize(13);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(11));

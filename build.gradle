@@ -1,0 +1,6 @@
+// Top-level build file. Versions pinned to the existing local toolchain:
+// JDK 17 (toolchain/jdk17), Android SDK platform/build-tools 34
+// (toolchain/android-sdk). AGP 8.5.2 requires Gradle 8.7+ and JDK 17.
+plugins {
+    id 'com.android.application' version '8.5.2' apply false
+}

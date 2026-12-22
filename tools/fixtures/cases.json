@@ -1,0 +1,941 @@
+{
+  "comment": "znode v37 DOM/extraction fixtures. Snapshot fields mirror ReplyExtractor.Snapshot; streaming/composerEnabled/sendEnabled are -1 unknown, 0 no, 1 yes.",
+  "cases": [
+    {
+      "name": "normal-structured",
+      "type": "extract",
+      "sent": "[znode team] introduce yourself",
+      "baseline": {
+        "msgCount": 2,
+        "assistant": [
+          "Old reply."
+        ],
+        "pageText": "Old reply.\nMessage"
+      },
+      "current": {
+        "msgCount": 4,
+        "assistant": [
+          "Old reply.",
+          "Hi, I am Nova."
+        ],
+        "pageText": "Old reply.\n[znode team] introduce yourself\nHi, I am Nova.\nMessage",
+        "streaming": 0,
+        "composerEnabled": 1,
+        "sendEnabled": 0
+      },
+      "expect": {
+        "ok": true,
+        "method": "structured",
+        "cleanEquals": "Hi, I am Nova.",
+        "state": "NORMAL"
+      }
+    },
+    {
+      "name": "streaming-then-complete",
+      "type": "sequence",
+      "sent": "write a poem",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "pageText": ""
+      },
+      "polls": [
+        {
+          "msgCount": 2,
+          "assistant": [
+            "Roses are"
+          ],
+          "pageText": "write a poem\nRoses are",
+          "streaming": 1,
+          "composerEnabled": 0,
+          "sendEnabled": -1
+        },
+        {
+          "msgCount": 2,
+          "assistant": [
+            "Roses are red"
+          ],
+          "pageText": "write a poem\nRoses are red",
+          "streaming": 1,
+          "composerEnabled": 0,
+          "sendEnabled": -1
+        },
+        {
+          "msgCount": 2,
+          "assistant": [
+            "Roses are red, violets blue."
+          ],
+          "pageText": "write a poem\nRoses are red, violets blue.",
+          "streaming": 0,
+          "composerEnabled": 1,
+          "sendEnabled": 0
+        },
+        {
+          "msgCount": 2,
+          "assistant": [
+            "Roses are red, violets blue."
+          ],
+          "pageText": "write a poem\nRoses are red, violets blue.",
+          "streaming": 0,
+          "composerEnabled": 1,
+          "sendEnabled": 0
+        },
+        {
+          "msgCount": 2,
+          "assistant": [
+            "Roses are red, violets blue."
+          ],
+          "pageText": "write a poem\nRoses are red, violets blue.",
+          "streaming": 0,
+          "composerEnabled": 1,
+          "sendEnabled": 0
+        }
+      ],
+      "expect": {
+        "completeAt": 4,
+        "state": "NORMAL"
+      }
+    },
+    {
+      "name": "streaming-stable-text-never-completes-early",
+      "type": "sequence",
+      "sent": "hi",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "pageText": ""
+      },
+      "polls": [
+        {
+          "msgCount": 2,
+          "assistant": [
+            "Same text"
+          ],
+          "pageText": "hi\nSame text",
+          "streaming": 1,
+          "composerEnabled": 1,
+          "sendEnabled": 1
+        },
+        {
+          "msgCount": 2,
+          "assistant": [
+            "Same text"
+          ],
+          "pageText": "hi\nSame text",
+          "streaming": 1,
+          "composerEnabled": 1,
+          "sendEnabled": 1
+        },
+        {
+          "msgCount": 2,
+          "assistant": [
+            "Same text"
+          ],
+          "pageText": "hi\nSame text",
+          "streaming": 1,
+          "composerEnabled": 1,
+          "sendEnabled": 1
+        },
+        {
+          "msgCount": 2,
+          "assistant": [
+            "Same text"
+          ],
+          "pageText": "hi\nSame text",
+          "streaming": 1,
+          "composerEnabled": 1,
+          "sendEnabled": 1
+        }
+      ],
+      "expect": {
+        "completeAt": -1,
+        "state": "STREAMING"
+      }
+    },
+    {
+      "name": "history-dump-rejected",
+      "type": "extract",
+      "sent": "again introduce urself",
+      "baseline": {
+        "msgCount": 2,
+        "assistant": [
+          "Team reply."
+        ],
+        "pageText": "Team reply.\nMessage"
+      },
+      "current": {
+        "msgCount": 40,
+        "assistant": [
+          "AI briefing item",
+          "Blazer chat reply",
+          "Video edit reply",
+          "More history"
+        ],
+        "pageText": "Unread chats\nUser message: hello\nAssistant message: old\nAssistant message: older",
+        "streaming": 0,
+        "composerEnabled": 1,
+        "sendEnabled": 0
+      },
+      "expect": {
+        "ok": false,
+        "rejectReason": "structured-baseline-lost"
+      }
+    },
+    {
+      "name": "history-markers-in-clean-rejected",
+      "type": "extract",
+      "sent": "hi",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "pageText": ""
+      },
+      "current": {
+        "msgCount": 3,
+        "assistant": [
+          "User message: secret history\nAssistant message: old reply"
+        ],
+        "pageText": "hi\nUser message: secret history",
+        "streaming": 0,
+        "composerEnabled": 1,
+        "sendEnabled": 0
+      },
+      "expect": {
+        "ok": false,
+        "rejectReason": "history-user-marker",
+        "state": "HISTORY"
+      }
+    },
+    {
+      "name": "approval-card",
+      "type": "sequence",
+      "sent": "send that email",
+      "baseline": {
+        "msgCount": 2,
+        "assistant": [
+          "Ready."
+        ],
+        "pageText": "Ready.\nMessage"
+      },
+      "polls": [
+        {
+          "msgCount": 3,
+          "assistant": [
+            "Ready."
+          ],
+          "pageText": "Ready.\nsend that email\nApprove this action?",
+          "streaming": 0,
+          "composerEnabled": 1,
+          "sendEnabled": 0,
+          "approval": true
+        },
+        {
+          "msgCount": 3,
+          "assistant": [
+            "Ready."
+          ],
+          "pageText": "Ready.\nsend that email\nApprove this action?",
+          "streaming": 0,
+          "composerEnabled": 1,
+          "sendEnabled": 0,
+          "approval": true
+        },
+        {
+          "msgCount": 3,
+          "assistant": [
+            "Ready."
+          ],
+          "pageText": "Ready.\nsend that email\nApprove this action?",
+          "streaming": 0,
+          "composerEnabled": 1,
+          "sendEnabled": 0,
+          "approval": true
+        }
+      ],
+      "expect": {
+        "completeAt": -1,
+        "state": "APPROVAL"
+      }
+    },
+    {
+      "name": "logged-out",
+      "type": "extract",
+      "sent": "hi",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "pageText": ""
+      },
+      "current": {
+        "msgCount": 0,
+        "assistant": [],
+        "pageText": "Log in\nSign in\nContinue with Google",
+        "login": true
+      },
+      "expect": {
+        "ok": false,
+        "state": "LOGGED_OUT"
+      }
+    },
+    {
+      "name": "usage-limit",
+      "type": "sequence",
+      "sent": "hi",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "pageText": ""
+      },
+      "polls": [
+        {
+          "msgCount": 2,
+          "assistant": [
+            "You have reached your usage limit. Try again later."
+          ],
+          "pageText": "hi\nYou have reached your usage limit. Try again later.",
+          "streaming": 0,
+          "composerEnabled": 1,
+          "sendEnabled": 0
+        },
+        {
+          "msgCount": 2,
+          "assistant": [
+            "You have reached your usage limit. Try again later."
+          ],
+          "pageText": "hi\nYou have reached your usage limit. Try again later.",
+          "streaming": 0,
+          "composerEnabled": 1,
+          "sendEnabled": 0
+        },
+        {
+          "msgCount": 2,
+          "assistant": [
+            "You have reached your usage limit. Try again later."
+          ],
+          "pageText": "hi\nYou have reached your usage limit. Try again later.",
+          "streaming": 0,
+          "composerEnabled": 1,
+          "sendEnabled": 0
+        }
+      ],
+      "expect": {
+        "completeAt": -1,
+        "state": "LIMIT"
+      }
+    },
+    {
+      "name": "long-reply-mentioning-limits-is-normal",
+      "type": "extract",
+      "sent": "explain rate limits",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "pageText": ""
+      },
+      "current": {
+        "msgCount": 2,
+        "assistant": [
+          "A rate limit caps requests per minute. Token buckets refill steadily, bursts are smoothed, and clients should back off exponentially with jitter, honour Retry-After headers, cache aggressively, and batch calls where possible. Per-user and per-IP buckets are usually combined, and a usage limit is the longer-window cousin of the same idea, resetting hourly or daily depending on the plan tier and the endpoint cost class involved in the request path."
+        ],
+        "pageText": "explain rate limits\nA rate limit caps requests",
+        "streaming": 0,
+        "composerEnabled": 1,
+        "sendEnabled": 0
+      },
+      "expect": {
+        "ok": true,
+        "method": "structured",
+        "state": "NORMAL"
+      }
+    },
+    {
+      "name": "suffix-fallback-gated",
+      "type": "extract",
+      "sent": "[znode lab] ping",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "pageText": "Welcome to the team session page with some header text\nMessage"
+      },
+      "current": {
+        "msgCount": 0,
+        "assistant": [],
+        "pageText": "Welcome to the team session page with some header text\n[znode lab] ping\nlab ok\nMessage",
+        "streaming": 0,
+        "composerEnabled": 1,
+        "sendEnabled": 0
+      },
+      "expect": {
+        "ok": true,
+        "method": "suffix",
+        "cleanEquals": "lab ok",
+        "state": "NORMAL"
+      }
+    },
+    {
+      "name": "baseline-dom-quiet",
+      "type": "baseline",
+      "polls": [
+        {
+          "msgCount": 1,
+          "assistant": [
+            "Loading"
+          ],
+          "pageText": "Loading"
+        },
+        {
+          "msgCount": 2,
+          "assistant": [
+            "Old reply."
+          ],
+          "pageText": "Old reply.\nMessage"
+        },
+        {
+          "msgCount": 2,
+          "assistant": [
+            "Old reply."
+          ],
+          "pageText": "Old reply.\nMessage"
+        }
+      ],
+      "expect": {
+        "quietAt": 2
+      }
+    },
+    {
+      "name": "baseline-never-quiet",
+      "type": "baseline",
+      "polls": [
+        {
+          "msgCount": 1,
+          "assistant": [
+            "A"
+          ],
+          "pageText": "A"
+        },
+        {
+          "msgCount": 2,
+          "assistant": [
+            "B"
+          ],
+          "pageText": "B"
+        },
+        {
+          "msgCount": 3,
+          "assistant": [
+            "C"
+          ],
+          "pageText": "C"
+        }
+      ],
+      "expect": {
+        "quietAt": -1
+      }
+    },
+    {
+      "name": "selector-miss-aria-variant",
+      "type": "extract",
+      "sent": "[znode team] introduce yourself",
+      "baseline": {
+        "msgCount": 2,
+        "assistant": [
+          "Old reply."
+        ],
+        "alt": [
+          "Old reply."
+        ],
+        "blocks": [
+          "Old reply."
+        ],
+        "cand": 3,
+        "unknown": 1,
+        "main": 1,
+        "pageText": "Old reply.\nMessage"
+      },
+      "current": {
+        "msgCount": 4,
+        "assistant": [
+          "Old reply."
+        ],
+        "alt": [
+          "Old reply.",
+          "Hi, I am javri, your personal agent."
+        ],
+        "blocks": [
+          "Old reply.",
+          "[znode team] introduce yourself",
+          "Hi, I am javri, your personal agent."
+        ],
+        "cand": 5,
+        "unknown": 1,
+        "main": 1,
+        "pageText": "Old reply.\n[znode team] introduce yourself\nHi, I am javri, your personal agent.\nMessage",
+        "streaming": 0,
+        "composerEnabled": 1
+      },
+      "expect": {
+        "ok": true,
+        "method": "aria",
+        "cleanEquals": "Hi, I am javri, your personal agent.",
+        "ladderContains": "structured:no-new>aria:ok",
+        "state": "NORMAL"
+      }
+    },
+    {
+      "name": "selector-miss-geometry-echo",
+      "type": "extract",
+      "sent": "[znode team] introduce yourself",
+      "baseline": {
+        "msgCount": 1,
+        "assistant": [
+          "Old reply."
+        ],
+        "alt": [],
+        "blocks": [
+          "Old reply."
+        ],
+        "cand": 2,
+        "unknown": 2,
+        "main": 1,
+        "pageText": "Old reply.\nMessage"
+      },
+      "current": {
+        "msgCount": 2,
+        "assistant": [
+          "Old reply."
+        ],
+        "alt": [],
+        "blocks": [
+          "Old reply.",
+          "[znode team] introduce yourself",
+          "Hi, I am Nova.",
+          "I help Owner every day.",
+          "9:35 PM"
+        ],
+        "cand": 2,
+        "unknown": 4,
+        "main": 1,
+        "pageText": "Old reply.\n[znode team] introduce yourself\nHi, I am Nova.\nMessage",
+        "streaming": 0,
+        "composerEnabled": 1
+      },
+      "expect": {
+        "ok": true,
+        "method": "geometry",
+        "cleanEquals": "Hi, I am Nova.\nI help Owner every day.",
+        "ladderContains": "geometry:ok-echo",
+        "state": "NORMAL"
+      }
+    },
+    {
+      "name": "selector-miss-geometry-baseline-anchor",
+      "type": "extract",
+      "sent": "[znode team] introduce yourself",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [
+          "Charter text block",
+          "Old reply."
+        ],
+        "pageText": "Charter text block\nOld reply.\nMessage"
+      },
+      "current": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [
+          "Charter text block",
+          "Old reply.",
+          "Hi, I am javri, your personal agent."
+        ],
+        "pageText": "Charter text block\nOld reply.\nHi, I am javri, your personal agent.\nMessage",
+        "streaming": 0,
+        "composerEnabled": 1
+      },
+      "expect": {
+        "ok": true,
+        "method": "geometry",
+        "cleanEquals": "Hi, I am javri, your personal agent.",
+        "ladderContains": "geometry:ok-baseline"
+      }
+    },
+    {
+      "name": "geometry-history-dump-rejected",
+      "type": "extract",
+      "sent": "again introduce urself",
+      "baseline": {
+        "msgCount": 1,
+        "assistant": [],
+        "alt": [],
+        "blocks": [
+          "Team reply."
+        ],
+        "pageText": "Team reply.\nMessage"
+      },
+      "current": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [
+          "Team reply.",
+          "History block 0",
+          "History block 1",
+          "History block 2",
+          "History block 3",
+          "History block 4",
+          "History block 5",
+          "History block 6",
+          "History block 7",
+          "History block 8",
+          "History block 9",
+          "History block 10",
+          "History block 11"
+        ],
+        "pageText": "Unread chats\nUser message: hello\nAssistant message: old",
+        "streaming": 0,
+        "composerEnabled": 1
+      },
+      "expect": {
+        "ok": false,
+        "rejectReason": "geometry-too-many-new",
+        "ladderContains": "geometry:too-many-new"
+      }
+    },
+    {
+      "name": "alt-history-suspect-rejected",
+      "type": "extract",
+      "sent": "[znode team] introduce yourself",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [],
+        "pageText": "Welcome\nMessage"
+      },
+      "current": {
+        "msgCount": 4,
+        "assistant": [],
+        "alt": [
+          "Hist 1",
+          "Hist 2",
+          "Hist 3",
+          "Hist 4"
+        ],
+        "blocks": [],
+        "pageText": "Unread chats\nHist 1",
+        "streaming": 0,
+        "composerEnabled": 1
+      },
+      "expect": {
+        "ok": false,
+        "rejectReason": "aria-history-suspect"
+      }
+    },
+    {
+      "name": "suffix-echo-anchor-rerender",
+      "type": "extract",
+      "sent": "[znode team] introduce yourself",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [],
+        "pageText": "javri idle 9:30 PM\nOld reply.\nMessage"
+      },
+      "current": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [],
+        "pageText": "javri working 9:35 PM\nOld reply.\n[znode team] introduce yourself\nHi, I am javri, your personal agent.\nMessage",
+        "streaming": 0,
+        "composerEnabled": 1
+      },
+      "expect": {
+        "ok": true,
+        "method": "suffix",
+        "cleanEquals": "Hi, I am javri, your personal agent.",
+        "ladderContains": "suffix:ok"
+      }
+    },
+    {
+      "name": "suffix-echo-not-new-retry",
+      "type": "extract",
+      "sent": "[znode team] introduce yourself",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [],
+        "pageText": "Header A\n[znode team] introduce yourself\nOld reply.\nMessage"
+      },
+      "current": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [],
+        "pageText": "Header B changed\n[znode team] introduce yourself\nOld reply.\nMessage",
+        "streaming": 0,
+        "composerEnabled": 1
+      },
+      "expect": {
+        "ok": false,
+        "rejectReason": "baseline-mismatch"
+      }
+    },
+    {
+      "name": "suffix-multiline-echo-collapsed-blanks",
+      "type": "extract",
+      "sent": "[znode team] introduce\n\nyourself please",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [],
+        "pageText": "Header\nMessage"
+      },
+      "current": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [],
+        "pageText": "Header\n[znode team] introduce\nyourself please\nHi, I am javri, your personal agent.\nMessage",
+        "streaming": 0,
+        "composerEnabled": 1
+      },
+      "expect": {
+        "ok": true,
+        "method": "suffix",
+        "cleanEquals": "Hi, I am javri, your personal agent."
+      }
+    },
+    {
+      "name": "approval-with-structured-reply-never-completes",
+      "type": "sequence",
+      "sent": "send that email",
+      "baseline": {
+        "msgCount": 2,
+        "assistant": [
+          "Ready."
+        ],
+        "pageText": "Ready.\nMessage"
+      },
+      "polls": [
+        {
+          "msgCount": 4,
+          "assistant": [
+            "Ready.",
+            "I can send it once approved."
+          ],
+          "pageText": "Ready.\nsend that email\nI can send it once approved.\nApprove",
+          "streaming": 0,
+          "composerEnabled": 1,
+          "approval": true
+        },
+        {
+          "msgCount": 4,
+          "assistant": [
+            "Ready.",
+            "I can send it once approved."
+          ],
+          "pageText": "Ready.\nsend that email\nI can send it once approved.\nApprove",
+          "streaming": 0,
+          "composerEnabled": 1,
+          "approval": true
+        },
+        {
+          "msgCount": 4,
+          "assistant": [
+            "Ready.",
+            "I can send it once approved."
+          ],
+          "pageText": "Ready.\nsend that email\nI can send it once approved.\nApprove",
+          "streaming": 0,
+          "composerEnabled": 1,
+          "approval": true
+        }
+      ],
+      "expect": {
+        "completeAt": -1,
+        "state": "APPROVAL"
+      }
+    },
+    {
+      "name": "geometry-working-status-not-a-reply",
+      "type": "extract",
+      "sent": "[znode team] introduce yourself",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [
+          "Old reply."
+        ],
+        "pageText": "Old reply.\nMessage"
+      },
+      "current": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [
+          "Old reply.",
+          "[znode team] introduce yourself",
+          "Working…"
+        ],
+        "pageText": "Old reply.\n[znode team] introduce yourself\nWorking…\nMessage",
+        "streaming": 1,
+        "composerEnabled": 0
+      },
+      "expect": {
+        "ok": false,
+        "ladderContains": "geometry:no-new-blocks"
+      }
+    },
+    {
+      "name": "main-link-repair-decision",
+      "type": "link",
+      "stored": "https://muse.ai/",
+      "expect": {
+        "decision": "REPAIR_AUTO_SETUP"
+      }
+    },
+    {
+      "name": "non-thread-link-repair-decision",
+      "type": "link",
+      "stored": "https://muse.ai/chat/abc123",
+      "expect": {
+        "decision": "REPAIR_AUTO_SETUP"
+      }
+    },
+    {
+      "name": "thread-link-use-decision",
+      "type": "link",
+      "stored": "https://muse.ai/thread/abc123",
+      "expect": {
+        "decision": "USE_LINK"
+      }
+    },
+    {
+      "name": "thread-new-link-use-decision",
+      "type": "link",
+      "stored": "https://muse.ai/thread/new",
+      "expect": {
+        "decision": "USE_LINK"
+      }
+    },
+    {
+      "name": "empty-link-auto-setup-decision",
+      "type": "link",
+      "stored": "",
+      "expect": {
+        "decision": "AUTO_SETUP"
+      }
+    },
+    {
+      "name": "main-link-no-team-blocked",
+      "type": "link",
+      "stored": "https://muse.ai/",
+      "expect": {
+        "decision": "BLOCKED",
+        "hasTeam": false
+      }
+    },
+    {
+      "name": "landed-main-repair-decision",
+      "type": "link",
+      "stored": "https://muse.ai/thread/abc123",
+      "current": "https://muse.ai/",
+      "elapsedMs": 9000,
+      "expect": {
+        "decision": "REPAIR_AUTO_SETUP"
+      }
+    },
+    {
+      "name": "landed-main-grace-wait-decision",
+      "type": "link",
+      "stored": "https://muse.ai/thread/abc123",
+      "current": "https://muse.ai/",
+      "elapsedMs": 3000,
+      "expect": {
+        "decision": "WAIT"
+      }
+    },
+    {
+      "name": "landed-thread-use-decision",
+      "type": "link",
+      "stored": "https://muse.ai/thread/abc123",
+      "current": "https://muse.ai/thread/abc123",
+      "elapsedMs": 9000,
+      "expect": {
+        "decision": "USE_LINK"
+      }
+    },
+    {
+      "name": "baseline0-suffix-clean",
+      "type": "extract",
+      "sent": "[znode team] introduce yourself",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [],
+        "cand": 0,
+        "unknown": 0,
+        "main": 1,
+        "pageText": "javri\nNew side chat\nMessage"
+      },
+      "current": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [],
+        "cand": 0,
+        "unknown": 0,
+        "main": 1,
+        "pageText": "javri\n[znode team] introduce yourself\nHi, I am javri, your personal agent.\nMessage",
+        "streaming": 0,
+        "composerEnabled": 1
+      },
+      "expect": {
+        "ok": true,
+        "method": "suffix",
+        "cleanEquals": "Hi, I am javri, your personal agent.",
+        "ladderContains": "structured:empty>aria:empty>geometry:empty>suffix:ok"
+      }
+    },
+    {
+      "name": "baseline0-history-reject",
+      "type": "extract",
+      "sent": "[znode team] introduce yourself",
+      "baseline": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [],
+        "cand": 0,
+        "unknown": 0,
+        "main": 1,
+        "pageText": "javri\nMessage"
+      },
+      "current": {
+        "msgCount": 0,
+        "assistant": [],
+        "alt": [],
+        "blocks": [],
+        "cand": 0,
+        "unknown": 0,
+        "main": 1,
+        "pageText": "Unread chats\n[znode team] introduce yourself\nUser message: old question\nAssistant message: old answer\nAssistant message: older answer",
+        "streaming": 0,
+        "composerEnabled": 1
+      },
+      "expect": {
+        "ok": false,
+        "rejectReason": "history-user-marker",
+        "state": "HISTORY"
+      }
+    }
+  ]
+}

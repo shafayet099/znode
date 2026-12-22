@@ -12,9 +12,15 @@ Thanks for helping make znode better.
   personal data, or screenshots showing private chats.
 
 ## Build and test
-See the build section in [README.md](README.md). The app is pure Java with
-a scripted `aapt2 -> javac -> d8 -> zipalign -> apksigner` pipeline; there is
-no Gradle project.
+See the build section in [README.md](README.md) and
+[GRADLE-BUILD.md](GRADLE-BUILD.md). The app is pure Java: Gradle
+(wrapper 8.7, AGP 8.5.2) is the primary build and the scripted
+`aapt2 -> javac -> d8 -> zipalign -> apksigner` pipeline
+(`app/build.sh`) is the fallback; both build the same files. Run
+`./gradlew :app:fixtureTest` (160 JVM fixtures) and
+`./gradlew :app:lintRelease` before sending changes. Signing
+passwords come from the environment only — never commit a keystore,
+`local.properties`, or a password.
 
 Install updates over the old app. Never uninstall first when testing login
 persistence, because slot data is removed with the app.

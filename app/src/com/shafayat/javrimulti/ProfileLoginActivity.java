@@ -33,6 +33,20 @@ public class ProfileLoginActivity extends Activity {
     private String agentName = "";
     private TextView status;
 
+    @Override protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(Phase6.wrap(base));
+    }
+
+    @Override protected void onPause() {
+        Phase6.noteBackground();
+        super.onPause();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        Phase6.maybeLock(this);
+    }
+
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         slot = getIntent().getIntExtra("slot", 1);
@@ -55,7 +69,7 @@ public class ProfileLoginActivity extends Activity {
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView title = new TextView(this);
         title.setText("Migrate " + agentName);
-        title.setTextColor(Color.WHITE);
+        title.setTextColor(Theme.TEXT);
         title.setTextSize(17);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         texts.addView(title);
@@ -70,7 +84,7 @@ public class ProfileLoginActivity extends Activity {
         Button done = new Button(this);
         done.setText("Done");
         done.setAllCaps(false);
-        done.setTextColor(Color.WHITE);
+        done.setTextColor(Theme.ON_ACCENT);
         done.setTypeface(Typeface.DEFAULT_BOLD);
         android.graphics.drawable.GradientDrawable bg =
             new android.graphics.drawable.GradientDrawable();

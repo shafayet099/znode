@@ -20,6 +20,7 @@ public class ZnodeApp extends Application {
     @Override public void onCreate() {
         super.onCreate();
         Diagnostics.init(this);
+        Phase6.applyTheme(this);
         // v40: clear bad (main/non-thread) team links once per
         // main-process start; rounds repair via fresh side chat.
         try {

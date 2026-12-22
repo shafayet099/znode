@@ -61,7 +61,7 @@ public final class TopToast {
             pill.setTextSize(13);
             pill.setTypeface(Typeface.create("sans-serif-medium",
                 Typeface.NORMAL));
-            pill.setTextColor(Color.WHITE);
+            pill.setTextColor(Theme.TEXT);
             pill.setGravity(Gravity.CENTER);
             // v30: long guidance toasts (login/download help) were
             // ellipsized at 2 lines, especially at large font scale.
@@ -74,7 +74,7 @@ public final class TopToast {
             pill.setPadding(dpF.applyAsInt(18), dpF.applyAsInt(10), dpF.applyAsInt(18), dpF.applyAsInt(10));
             GradientDrawable bg = new GradientDrawable();
             bg.setCornerRadius(999f);
-            bg.setColor(Color.argb(242, 29, 29, 40)); // CARD_TOP, near-opaque
+            bg.setColor((Theme.CARD_TOP & 0x00FFFFFF) | 0xF2000000);
             bg.setStroke(Math.max(1, dpF.applyAsInt(1)), Theme.BORDER);
             pill.setBackground(bg);
             pill.setElevation(dpF.applyAsInt(12));

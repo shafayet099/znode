@@ -103,7 +103,7 @@ public final class Ui {
 
     public static void styleInput(EditText input) {
         Context ctx = input.getContext();
-        input.setTextColor(Color.WHITE);
+        input.setTextColor(Theme.TEXT);
         input.setHintTextColor(Theme.MUTED);
         input.setTextSize(15);
         input.setBackground(rounded(ctx, Theme.INPUT, 14, Theme.BORDER));
@@ -112,7 +112,7 @@ public final class Ui {
     }
 
     public static void styleCheckBox(CheckBox cb) {
-        cb.setTextColor(Color.WHITE);
+        cb.setTextColor(Theme.TEXT);
         cb.setTextSize(15);
         cb.setMinHeight(dp(cb.getContext(), 52));
         cb.setButtonTintList(ColorStateList.valueOf(Theme.ACCENT_SOFT));
@@ -149,7 +149,7 @@ public final class Ui {
         if (title != null && !title.isEmpty()) {
             TextView t = new TextView(ctx);
             t.setText(title);
-            t.setTextColor(Color.WHITE);
+            t.setTextColor(Theme.TEXT);
             t.setTextSize(19);
             t.setTypeface(Typeface.DEFAULT_BOLD);
             col.addView(t);
@@ -212,7 +212,7 @@ public final class Ui {
     public static FrameLayout iconTile(Context ctx, int iconRes, boolean danger) {
         FrameLayout tile = new FrameLayout(ctx);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(danger ? Theme.DANGER_BG : Color.rgb(30, 34, 66));
+        bg.setColor(danger ? Theme.DANGER_BG : Theme.CARD_TOP);
         bg.setCornerRadius(dp(ctx, 15));
         bg.setStroke(dp(ctx, 1), Theme.BORDER);
         tile.setBackground(bg);
@@ -251,7 +251,7 @@ public final class Ui {
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         TextView title = new TextView(ctx);
         title.setText(item.title);
-        title.setTextColor(Color.WHITE);
+        title.setTextColor(Theme.TEXT);
         title.setTextSize(16);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         texts.addView(title);

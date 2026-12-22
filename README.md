@@ -11,8 +11,9 @@ lets those agents **work together in team group chats** inside one app.
 > web app: every slot is a WebView with its own data directory, so cookies and
 > logins never mix. There is no znode server and no znode account.
 
-Current version: **40.0** (versionCode 40) · minSdk 28 · targetSdk 34 ·
-pure Java, no Gradle, ~386 KB APK · **all features free, no plans, no paywall**
+Current version: **45.0** (versionCode 45) · minSdk 28 · targetSdk 34 ·
+pure Java, Gradle build (manual script fallback), ~408 KB APK ·
+**all features free, no plans, no paywall**
 
 ## Features
 
@@ -62,8 +63,9 @@ pure Java, no Gradle, ~386 KB APK · **all features free, no plans, no paywall**
   rejected, and a message is **never** sent into your main 1‑1 chat — a
   broken team link is repaired once into a fresh dedicated session, or the
   round fails honestly in plain words. **Phone-proven: in-app self-test
-  8/8 passed on 2026-12-23** (environment, team Ask, repeat Ask, @Mention,
-  Relay, download, dry update check, diagnostics).
+  8/8 at v40 and 16/16 at v44, both on 2026-12-23** (environment, team
+  Ask, repeat Ask, @Mention, Relay, download, dry update check,
+  diagnostics, plus the v42–v44 checks below).
 - **Identity guard (v35)** — each migrated profile's detected agent identity
   is checked against its slot; swapped identities are detected and can be
   swapped/reset from Settings instead of silently answering as each other.
@@ -78,6 +80,37 @@ pure Java, no Gradle, ~386 KB APK · **all features free, no plans, no paywall**
   Settings). **Run self-test** proves the whole team pipeline in one tap
   and produces a redacted report (codes and short excerpts only — no
   tokens, cookies, or URLs) you can copy/share.
+- **Data layer (v42)** — a local SQLite mirror of the JSON stores (JSON
+  stays the source of truth; a database failure never blocks the app)
+  powers **global search** (agents/teams/messages/tasks/files) and a
+  **Monitor** (counts, opens/team rounds over 7 days, usage history).
+  **Export/import backup** covers teams, tasks, timelines, and plain
+  settings only — never logins, cookies, session links, or tokens;
+  import merges and never overwrites existing teams.
+- **Team power (v43)** — team roles/divisions with an optional manager
+  (carried in the charter, with role-suggestion chips), **Broadcast**
+  mode with per-agent results, shared team files (manual forward by
+  default; auto-forward is an announced opt-in), a task lifecycle
+  (queued → working → blocked → verify → done, with verify-by and
+  transfer notes), an optional manager summary after Ask/Broadcast,
+  and scheduled team tasks that run while znode is open (stated plainly
+  in the UI — nothing runs while the phone/app is closed).
+- **Polish, security, reach (v44)** — optional **app lock** (PIN stored
+  only as a salted hash, biometric unlock with PIN fallback, lock
+  timing), dynamic launcher shortcuts per agent/team, grouped team
+  notifications with quiet hours, login-health & storage screen (clear
+  caches only — logins kept), dark/light/system themes, Bangla/English
+  core labels, font-size options, and a first-run welcome guide that
+  existing users updating are never nagged with.
+- **Release hardening (v45)** — no new feature surface: the v44
+  decisions for fresh install vs update, logged-out, offline, low RAM,
+  delete-team-mid-round, process death (orphaned rounds are reported,
+  never resent), migration honesty, rollback limits, and hidden
+  developer diagnostics were extracted into pure helpers and locked by
+  **160 JVM fixtures**; a Guides row states the rollback limits
+  plainly (Android will not downgrade in place — export a backup,
+  uninstall, install the old APK, import, sign in again). See
+  [RELEASE-v45.md](RELEASE-v45.md).
 - **Polished UI (v32)** — the "+" button opens a rounded **New** sheet
   (**Add agent** / **Make team** with icon tiles); Settings groups controls
   first and tucks all manuals into one **Guides** folder; dialogs and menus
@@ -101,7 +134,8 @@ Google sign-in is blocked inside embedded WebViews
 
 ## Install
 
-**APK:** download the signed APK (`znode-v40.apk`) from the
+**APK:** download the signed APK (`znode-v45.apk`, SHA-256 in
+[RELEASE-v45.md](RELEASE-v45.md)) from the
 [latest GitHub Release](https://github.com/shafayet099/znode/releases/latest),
 or build it yourself (below) — it takes one script. Sign in to each slot
 with **email + code** (Google sign-in is blocked in WebViews). Updates
@@ -111,32 +145,49 @@ reason. After installing, About → "Check for updates" keeps you current.
 
 ## Build from source
 
-Requirements: JDK 17 and Android SDK build-tools 34.0.0 + platform android-34.
-No Gradle/Android Studio needed — the build is a scripted
-`aapt2 → javac → d8 → zipalign → apksigner` pipeline.
+Requirements: JDK 17 and Android SDK build-tools 34.0.0 + platform
+android-34. Primary build is Gradle (wrapper 8.7, AGP 8.5.2); a manual
+scripted `aapt2 → javac → d8 → zipalign → apksigner` build is kept as a
+fallback. Full detail, including signing, is in
+[GRADLE-BUILD.md](GRADLE-BUILD.md).
+
+Binary files (logo/launcher PNGs, the vendored AndroidX WebKit /
+annotation jars, the Gradle wrapper jar, and the fixture suite's
+org.json jar) are stored base64-encoded so the whole repo stays text.
+Decode the wrapper jar once, then build:
 
 ```bash
-cd app
-export JAVA_HOME=/path/to/jdk17
-export ANDROID_SDK=/path/to/android-sdk   # contains build-tools/34.0.0, platforms/android-34
-export ZNODE_KS_PASS='choose-a-password'  # used to create/use your signing keystore
-./build.sh
-# -> ../znode.apk
+base64 -d gradle/wrapper/gradle-wrapper.jar.b64 > gradle/wrapper/gradle-wrapper.jar
+chmod +x gradlew
+export ANDROID_HOME=/path/to/android-sdk  # or sdk.dir in local.properties
+export ZNODE_STORE_PASSWORD='your-keystore-password'
+export ZNODE_KEY_PASSWORD='your-key-password'
+./gradlew :app:packageReleaseApk
+# -> ./znode-v45.apk
 ```
 
-The first build generates `znode.keystore` in the repo root (git-ignored).
-**Back it up and keep the password** — future updates must be signed with the
-same key or Android will refuse to install them over the old app.
+Signing uses `javrimulti.keystore` (alias `javrimulti`) in the repo
+root — not included, never commit it; create your own with `keytool`
+(see GRADLE-BUILD.md). **Back it up and keep the passwords** — future
+updates must be signed with the same key or Android will refuse to
+install them over the old app. Passwords come from the environment
+only, never from files in this repo.
 
-Binary assets (logo/launcher PNGs and the vendored AndroidX WebKit /
-annotation jars the headless engine needs) are stored base64-encoded under
-`app/assets-base64/` so the whole repo stays text; `build.sh` decodes them
-into `app/res/` and `app/deps/` before compiling.
+Tests: `./gradlew :app:fixtureTest` runs the 160-case JVM fixture
+suite in `tools/fixtures/`; `./gradlew :app:lintRelease` runs lint
+(0 errors, 181 warnings at v45). The manual fallback is
+`cd app && ZNODE_KS_PASS=... ./build.sh` (see GRADLE-BUILD.md); it
+decodes `app/assets-base64/` into `app/res/` and `app/deps/` itself.
 
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — how everything works, what's done,
   what's pending
+- [GRADLE-BUILD.md](GRADLE-BUILD.md) — Gradle/manual builds and signing
+- [RELEASE-v45.md](RELEASE-v45.md) — v45 tester simulation, rollback
+  limits, outsider check, APK SHA-256
+- [tools/fixtures/README.md](tools/fixtures/README.md) — 160-case JVM
+  fixture suite
 - [docs/TEAM-CHAT-DESIGN.md](docs/TEAM-CHAT-DESIGN.md) — team-chat design
 - [docs/RESEARCH.md](docs/RESEARCH.md) — original research/options
 - [CHANGELOG.md](CHANGELOG.md) — version history summary
@@ -149,4 +200,5 @@ into `app/res/` and `app/deps/` before compiling.
 
 [MIT](LICENSE) © 2026 Shafayat. Icons: [Lucide](https://lucide.dev) (ISC).
 Vendored AndroidX WebKit/annotation jars: Apache License 2.0 (Android Open
-Source Project).
+Source Project). The test-only org.json jar under `tools/fixtures/` is
+not part of the APK.

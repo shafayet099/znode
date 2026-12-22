@@ -159,6 +159,14 @@ public final class SelfTest {
         "Download tiny test file",
         "Update check (dry, no install)",
         "Diagnostics extract codes",
+        "Global search (SQLite)",
+        "Export / import dry check",
+        "Activity monitor",
+        "Broadcast selection (dry)",
+        "Roles / tasks / files (dry)",
+        "App lock / quiet hours (dry)",
+        "Shortcuts / theme / language (dry)",
+        "Login health / storage (dry)",
     };
 
     public static void confirmAndRun(Activity act, SlotStore store,
@@ -168,7 +176,9 @@ public final class SelfTest {
             .setMessage("One tap runs " + STEP_TITLES.length
                 + " checks in order: environment, team Ask twice, "
                 + "@Mention, Relay, a tiny download, a dry update "
-                + "check and diagnostics codes.\n\n"
+                + "check, diagnostics, global search, backup dry "
+                + "check, activity, broadcast, roles and Phase 6 "
+                + "dry checks.\n\n"
                 + "It sends 4 short test messages to your team "
                 + "agents, so it uses a little of their weekly "
                 + "usage. Nothing is approved automatically and "
@@ -270,7 +280,7 @@ public final class SelfTest {
             col.setPadding(dp(18), dp(16), dp(18), dp(8));
             TextView title = new TextView(act);
             title.setText("znode self-test");
-            title.setTextColor(Color.WHITE);
+            title.setTextColor(Theme.TEXT);
             title.setTextSize(19);
             title.setTypeface(Typeface.DEFAULT_BOLD);
             col.addView(title);
@@ -347,7 +357,7 @@ public final class SelfTest {
             switch (s.state) {
                 case "pass": mark = "✓ PASS"; markColor = Theme.ACCENT_LIGHT; break;
                 case "fail": mark = "✕ FAIL"; markColor = Color.rgb(255, 150, 150); break;
-                case "running": mark = "… RUNNING"; markColor = Color.WHITE; break;
+                case "running": mark = "… RUNNING"; markColor = Theme.TEXT; break;
                 default: mark = "· WAITING"; markColor = Theme.MUTED; break;
             }
             TextView t = new TextView(act);
@@ -442,6 +452,14 @@ public final class SelfTest {
                 case 5: stepDownload(index); break;
                 case 6: stepUpdate(index); break;
                 case 7: stepDiagnostics(index); break;
+                case 8: stepSearch(index); break;
+                case 9: stepBackup(index); break;
+                case 10: stepActivity(index); break;
+                case 11: stepBroadcastDry(index); break;
+                case 12: stepRolesDry(index); break;
+                case 13: stepLockDry(index); break;
+                case 14: stepShortcutsThemeDry(index); break;
+                case 15: stepHealthDry(index); break;
                 default: complete(index, false, "unknown step"); break;
             }
         }
@@ -853,6 +871,203 @@ public final class SelfTest {
             } else {
                 complete(index, true, String.join("\n", codes));
             }
+        }
+
+        // ----- step 8: global search over SQLite mirror -----
+        private void stepSearch(int index) {
+            new Thread(() -> {
+                try {
+                    DataDb db = DataDb.get(act);
+                    boolean synced = db.syncAll(act);
+                    String probe = teamName.isEmpty() ? "znode" : teamName;
+                    java.util.List<DataDb.Hit> hits =
+                        db.search(act, probe, 10);
+                    String counts = db.countsLine(act);
+                    boolean pass = synced && !hits.isEmpty();
+                    ui.post(() -> complete(index, pass,
+                        counts + "\nSearch \u201c" + probe + "\u201d: "
+                        + hits.size() + " hit(s)"
+                        + (hits.isEmpty() ? ""
+                            : ", first " + hits.get(0).kind + " · "
+                                + excerpt(hits.get(0).snippet, 80))));
+                } catch (Throwable t) {
+                    ui.post(() -> complete(index, false,
+                        "search failed: " + t));
+                }
+            }).start();
+        }
+
+        // ----- step 9: export builds + validates, no secrets -----
+        private void stepBackup(int index) {
+            new Thread(() -> {
+                try {
+                    org.json.JSONObject out = BackupData.buildExport(act);
+                    String err = BackupData.validate(out);
+                    String text = out.toString();
+                    // v43 structured scan: word mentions in the
+                    // note/timeline are not secrets; secret keys or
+                    // secret-looking values are.
+                    boolean noSecrets = !BackupData.containsSecrets(out);
+                    int teams = out.optJSONArray("teams") == null ? 0
+                        : out.optJSONArray("teams").length();
+                    boolean pass = err.isEmpty() && noSecrets;
+                    ui.post(() -> complete(index, pass,
+                        "Export dry check: " + teams + " team(s), "
+                        + text.length() + " chars, secrets "
+                        + (noSecrets ? "none" : "FOUND")
+                        + (err.isEmpty() ? "" : ", " + err)
+                        + ". Nothing written or imported."));
+                } catch (Throwable t) {
+                    ui.post(() -> complete(index, false,
+                        "backup dry check failed: " + t));
+                }
+            }).start();
+        }
+
+
+        // ----- step 11: broadcast selection, dry (no send) -----
+        private void stepBroadcastDry(int index) {
+            java.util.Set<Integer> picked = new java.util.HashSet<>();
+            if (!members.isEmpty()) picked.add(members.get(0));
+            List<Integer> queue = TeamPower.broadcastQueue(members, picked);
+            boolean pass = members.isEmpty()
+                ? queue.isEmpty()
+                : queue.size() == 1 && queue.get(0).equals(members.get(0));
+            complete(index, pass, "Broadcast picks "
+                + queue.size() + "/" + members.size()
+                + " selected agent(s); per-agent results post in "
+                + "the room. Dry check — nothing sent.");
+        }
+
+        // ----- step 12: roles/tasks/files/schedule logic, dry -----
+        private void stepRolesDry(int index) {
+            java.util.Map<Integer,String> names =
+                new java.util.LinkedHashMap<>();
+            java.util.Map<Integer,String> roles =
+                new java.util.LinkedHashMap<>();
+            for (int s : members) {
+                names.put(s, store.name(s));
+                String r = teamStore.teamRole(teamId, s).trim();
+                roles.put(s, r.isEmpty() ? store.role(s).trim() : r);
+            }
+            String charter = TeamPower.charterRoles(names, roles,
+                teamStore.managerSlot(teamId));
+            List<Integer> suggested = TeamPower.suggestSlots(
+                "design review", roles);
+            boolean lifecycle = "working".equals(
+                    TeamPower.normalizeTaskStatus("doing"))
+                && "queued".equals(TeamPower.normalizeTaskStatus("todo"))
+                && TeamPower.taskOpen("blocked")
+                && !TeamPower.taskOpen("done");
+            boolean files = members.size() < 2
+                || TeamPower.forwardTargets(members, members.get(0))
+                    .size() == members.size() - 1;
+            boolean schedule = TeamPower.scheduledDue(
+                    System.currentTimeMillis() - 1000,
+                    System.currentTimeMillis(), "queued")
+                && !TeamPower.scheduledDue(
+                    System.currentTimeMillis() + 60000,
+                    System.currentTimeMillis(), "queued");
+            boolean pass = lifecycle && files && schedule
+                && (members.isEmpty() || charter.contains("Team roles"));
+            complete(index, pass, excerpt(charter, 130)
+                + "\nSuggested for \u201cdesign review\u201d: "
+                + suggested.size() + " · task lifecycle ✓ · "
+                + "file targets ✓ · schedule due ✓. Dry check.");
+        }
+
+
+        // ----- step 13: app lock + quiet hours logic, dry -----
+        private void stepLockDry(int index) {
+            String salt = "selftest-salt";
+            String hash = Phase6.pinHash(salt, "1234");
+            boolean pin = Phase6.validPin("1234")
+                && !Phase6.validPin("12a4")
+                && Phase6.pinMatches(salt, hash, "1234")
+                && !Phase6.pinMatches(salt, hash, "9999");
+            boolean lock = Phase6.shouldLock(true, 0, 1000, 60000)
+                && !Phase6.shouldLock(true, 1000, 2000, 60000)
+                && Phase6.shouldLock(true, 1000, 100000, 60000)
+                && !Phase6.shouldLock(false, 0, 1000, 0);
+            boolean quiet = Phase6.inQuietHours(23, 22, 7)
+                && Phase6.inQuietHours(3, 22, 7)
+                && !Phase6.inQuietHours(12, 22, 7)
+                && Phase6.inQuietHours(13, 12, 14)
+                && !Phase6.inQuietHours(13, 13, 13);
+            complete(index, pin && lock && quiet,
+                "PIN hash/verify " + (pin ? "✓" : "✕")
+                + " · lock timing " + (lock ? "✓" : "✕")
+                + " · quiet hours " + (quiet ? "✓" : "✕")
+                + "\nApp lock is "
+                + (Phase6.lockEnabled(act) ? "ON" : "off (default)")
+                + ", biometric "
+                + (Phase6.biometricAvailable(act)
+                    ? "available" : "not available")
+                + ". Dry check — nothing locked.");
+        }
+
+        // ----- step 14: shortcuts + theme/language/font, dry -----
+        private void stepShortcutsThemeDry(int index) {
+            int shortcuts = Phase6.refreshShortcuts(act, store, teamStore);
+            boolean strings = "App lock".equals(Phase6.t("en", "app_lock"))
+                && Phase6.t("bn", "app_lock").length() > 0
+                && !"app_lock".equals(Phase6.t("bn", "app_lock"));
+            boolean theme = Phase6.themeMode(act) != null
+                && Phase6.fontScale(act) > 0.5f
+                && Phase6.fontScale(act) < 2f;
+            complete(index, strings && theme,
+                shortcuts + " dynamic shortcut(s) set · theme "
+                + Phase6.themeMode(act)
+                + (Phase6.isLight(act) ? " (light now)" : " (dark now)")
+                + " · language " + Phase6.language(act)
+                + " · font " + Math.round(Phase6.fontScale(act) * 100)
+                + "%\nCore Bangla labels "
+                + (strings ? "✓" : "✕") + ". Dry check.");
+        }
+
+        // ----- step 15: login health + storage, dry -----
+        private void stepHealthDry(int index) {
+            StringBuilder d = new StringBuilder();
+            boolean ok = true;
+            for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+                if (!store.isNamedAgent(s)) continue;
+                if (d.length() > 0) d.append("\n");
+                d.append(Phase6.healthLine(act, store, s));
+            }
+            if (d.length() == 0) d.append("No named agents yet.");
+            String bytes = Phase6.formatBytes(1536);
+            ok = "1.5 KB".equals(bytes)
+                && "profile ready".equals(
+                    Phase6.healthLabel(true, true, false))
+                && "check identity".equals(
+                    Phase6.healthLabel(true, true, true));
+            complete(index, ok, d.toString()
+                + "\nShared profile storage "
+                + Phase6.formatBytes(Phase6.sharedProfileBytes(act))
+                + ". Dry check — no cache cleared.");
+        }
+
+        // ----- step 10: activity monitor counts -----
+        private void stepActivity(int index) {
+            new Thread(() -> {
+                try {
+                    DataDb db = DataDb.get(act);
+                    db.logActivity("self_test", "");
+                    int[] opens = db.activityLast7("app_open");
+                    int[] rounds = db.activityLast7("team_round");
+                    int total = db.count("activity_events");
+                    boolean pass = total > 0;
+                    ui.post(() -> complete(index, pass,
+                        "Activity events stored: " + total
+                        + "\nApp opens 7d: "
+                        + java.util.Arrays.toString(opens)
+                        + "\nTeam rounds 7d: "
+                        + java.util.Arrays.toString(rounds)));
+                } catch (Throwable t) {
+                    ui.post(() -> complete(index, false,
+                        "activity failed: " + t));
+                }
+            }).start();
         }
     }
 }

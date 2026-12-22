@@ -14,6 +14,18 @@
   all znode data (slot logins included), WebView debugging is off, and the
   in-page JS bridge only accepts calls from `muse.ai` pages.
 - **Downloads** you start are saved to `Downloads/znode` on your device.
+- **Search, Monitor, and backup stay local.** The SQLite mirror, global
+  search, and Monitor counts live in app-private storage. Exporting a
+  backup writes only teams, tasks, timelines, and plain settings to a
+  file you choose — never passwords, logins, cookies, session links,
+  or tokens — and importing merges without overwriting existing teams.
+- **App lock is local.** The optional PIN is stored only as a salted
+  hash; biometric unlock is handled by Android. Nothing is sent
+  anywhere to unlock.
+- **Notifications and scheduled tasks are local.** Team
+  finished/blocked notifications respect quiet hours; scheduled team
+  tasks run only while znode is open. Shared team files are forwarded
+  only to the agents you pick (auto-forward is an announced opt-in).
 - **Update check** is manual only: tapping About → "Check for updates"
   contacts GitHub to read the latest public release. No slot cookies or
   account data are sent, and nothing is downloaded or installed without

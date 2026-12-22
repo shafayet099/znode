@@ -2,6 +2,65 @@
 
 Full build-by-build log was kept during development; this is the short version.
 
+- **v45** — Phase 7 release hardening: no new feature surface. The v44
+  decisions for tester/outside-user scenarios (fresh install vs update,
+  logged-out, offline, low RAM, delete-team-mid-round, process death —
+  orphaned rounds reported, never resent — migration/re-login honesty,
+  rollback limits, developer diagnostics hidden in normal Settings)
+  were extracted into pure helpers (`Phase7.java`, no Android imports),
+  wired back into the same call sites, and locked by fixtures:
+  **160/160 JVM fixtures**, lint 0 errors / 181 warnings. One
+  user-facing addition: a Guides row, "Updates & rollback", stating
+  that Android will not downgrade in place (export backup, uninstall,
+  install old APK, import, sign in again). Self-test unchanged at 16
+  steps; v44 self-test was **16/16 on a real phone**, v45 phone
+  self-test is the same 16 steps. APK SHA-256:
+  `7c18f9e4e2e059224ce9c09b049cfa28fb6de5dea0c568df1e82d2177ad78948`.
+  Detail: [RELEASE-v45.md](RELEASE-v45.md).
+- **v44** — Phase 6 polish/security/reach: optional app lock (PIN 4–8
+  digits stored only as a salted SHA-256 hash, biometric unlock with
+  PIN fallback, lock timing; new `USE_BIOMETRIC` permission, 5 total),
+  dynamic shortcuts per agent/team, grouped team notifications with
+  quiet hours, login-health & storage screen (clear caches only,
+  logins kept), dark/light/system themes, Bangla/English core labels,
+  font-size options, first-run onboarding (existing users auto-marked
+  seen), accessibility pass. Legacy slot processes kept as fallback.
+  Self-test 16 steps, **16/16 passed on a real phone**. Fixtures
+  142/142, lint 0 errors / 181 warnings. APK SHA-256:
+  `9580e388b9bc948aff232a2bef77d41670125c80c7dc9f2a0fa9d67c0333b070`.
+- **v43** — export fix + Phase 5 team power: tokenised secret-key
+  matching so ordinary words in a backup note/timeline no longer fail
+  the export dry check, with deep strip/redaction of real secrets
+  (bearer tokens, assignments, session links, secret query params) at
+  any depth. Team roles/divisions + manager in the charter,
+  role-suggestion chips, Broadcast mode, shared team files (manual
+  forward default, announced auto-forward opt-in), task lifecycle
+  queued/working/blocked/verify/done, optional manager summary,
+  scheduled team tasks (run while znode is open). Self-test 13 steps,
+  **13/13 on a real phone**. Fixtures 135/135, lint 0 errors. APK
+  SHA-256:
+  `91acb486aa686f536737c242ed8196c6b78e87dc5d40f7fb40703ea563110b3c`.
+- **v42** — Phase 4 data layer: SQLite mirror (`DataDb`) of the JSON
+  stores with full-text search — JSON stays the source of truth and a
+  database failure never blocks the app. Global search sheet, Monitor
+  (counts, 7-day activity, usage history), export/import backup
+  (teams/tasks/timelines/settings only, never logins/cookies/session
+  links/tokens; import merges with fresh ids), approval tap-through
+  from a blocked member pill to that agent. Self-test 11 steps
+  (10/11 on phone; the one failure was the export dry-check false
+  positive fixed in v43). Fixtures 122/122, lint 0 errors. APK
+  SHA-256:
+  `c3825dffb69bc15a4d29ca5e89576924972d7038b5df7e3103503ab739d4c1c7`.
+- **v41** — Gradle migration, no behaviour change: Gradle wrapper 8.7 +
+  AGP 8.5.2 primary build on the unchanged layout, manual
+  `app/build.sh` fallback kept working, AndroidX WebKit as a Maven
+  dependency with transitives excluded to preserve the v40 runtime
+  dex, signing passwords from the environment only. Dex identical to
+  v40 plus two empty library `R` classes; same package, permissions,
+  and signing certificate. Self-test **8/8 on a real phone**.
+  Fixtures 116/116, lint 0 errors. APK SHA-256:
+  `05c2c56620e22ddcaaac2cfff07dcf70d259232ea73120386e793966b15e20f7`.
+
 - **v40** — team-link repair: a saved team-session link that redirects to
   the main chat in the headless profile is now repaired once, before
   anything is sent, into a fresh dedicated session (charter re-sent, real

@@ -25,7 +25,7 @@ public class UsageRingView extends View {
         ringPaint.setStrokeCap(Paint.Cap.ROUND);
         textPaint.setFakeBoldText(true);
         textPaint.setTextAlign(Paint.Align.CENTER);
-        textPaint.setColor(Color.WHITE);
+        textPaint.setColor(Theme.TEXT);
         subPaint.setTextAlign(Paint.Align.CENTER);
         subPaint.setColor(Theme.MUTED);
     }

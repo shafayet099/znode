@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# znode v40 — scripted build, no Gradle/Android Studio. All tools free.
+# znode v45 — scripted manual build (fallback; Gradle is primary, see
+# ../GRADLE-BUILD.md). No Android Studio needed. All tools free.
 # Requires: JDK 17 (JAVA_HOME), Android SDK build-tools 34.0.0 + platform
 # android-34 (ANDROID_SDK), and ZNODE_KS_PASS for the signing keystore.
 set -euo pipefail
