@@ -11,8 +11,8 @@ lets those agents **work together in team group chats** inside one app.
 > web app: every slot is a WebView with its own data directory, so cookies and
 > logins never mix. There is no znode server and no znode account.
 
-Current version: **32.0** (versionCode 32) · minSdk 28 · targetSdk 34 ·
-pure Java, no Gradle, ~278 KB APK · **all features free, no plans, no paywall**
+Current version: **40.0** (versionCode 40) · minSdk 28 · targetSdk 34 ·
+pure Java, no Gradle, ~386 KB APK · **all features free, no plans, no paywall**
 
 ## Features
 
@@ -55,6 +55,29 @@ pure Java, no Gradle, ~278 KB APK · **all features free, no plans, no paywall**
   agent to the session you left.
 - **Diagnostics** — built-in log (view/copy/share) with no chat content, URLs,
   or tokens, for debugging DOM changes.
+- **Headless team engine (v34–v40)** — team Ask / Relay / @Mention run in
+  the background in isolated WebView profiles (AndroidX `MULTI_PROFILE`),
+  with no screen-jumping into slot pages. Replies are extracted cleanly
+  (structured → aria → geometry → gated suffix ladder); old chat history is
+  rejected, and a message is **never** sent into your main 1‑1 chat — a
+  broken team link is repaired once into a fresh dedicated session, or the
+  round fails honestly in plain words. **Phone-proven: in-app self-test
+  8/8 passed on 2026-12-23** (environment, team Ask, repeat Ask, @Mention,
+  Relay, download, dry update check, diagnostics).
+- **Identity guard (v35)** — each migrated profile's detected agent identity
+  is checked against its slot; swapped identities are detected and can be
+  swapped/reset from Settings instead of silently answering as each other.
+- **Hardening (v37)** — fail-closed profile isolation (never a shared
+  profile), pre-send identity/session canary, origin-scoped JS bridge
+  (`muse.ai` only), navigation allowlist (external links go to your
+  browser), WebView debugging off, backup/data-extraction rules that exclude
+  all app data, and update verification by package + versionCode + signer +
+  SHA-256 (not size alone).
+- **Developer mode + self-test (v33/v38)** — tap the Settings logo/version
+  7× to unlock Developer mode (probe/diagnostics, kept out of normal
+  Settings). **Run self-test** proves the whole team pipeline in one tap
+  and produces a redacted report (codes and short excerpts only — no
+  tokens, cookies, or URLs) you can copy/share.
 - **Polished UI (v32)** — the "+" button opens a rounded **New** sheet
   (**Add agent** / **Make team** with icon tiles); Settings groups controls
   first and tucks all manuals into one **Guides** folder; dialogs and menus
@@ -78,7 +101,7 @@ Google sign-in is blocked inside embedded WebViews
 
 ## Install
 
-**APK:** download the signed APK (`znode-v32.apk`) from the
+**APK:** download the signed APK (`znode-v40.apk`) from the
 [latest GitHub Release](https://github.com/shafayet099/znode/releases/latest),
 or build it yourself (below) — it takes one script. Sign in to each slot
 with **email + code** (Google sign-in is blocked in WebViews). Updates
@@ -105,9 +128,10 @@ The first build generates `znode.keystore` in the repo root (git-ignored).
 **Back it up and keep the password** — future updates must be signed with the
 same key or Android will refuse to install them over the old app.
 
-Binary artwork (logo/launcher PNGs) is stored base64-encoded under
-`app/assets-base64/` so the whole repo stays text; `build.sh` decodes it into
-`app/res/` before compiling.
+Binary assets (logo/launcher PNGs and the vendored AndroidX WebKit /
+annotation jars the headless engine needs) are stored base64-encoded under
+`app/assets-base64/` so the whole repo stays text; `build.sh` decodes them
+into `app/res/` and `app/deps/` before compiling.
 
 ## Documentation
 
@@ -124,3 +148,5 @@ Binary artwork (logo/launcher PNGs) is stored base64-encoded under
 ## License
 
 [MIT](LICENSE) © 2026 Shafayat. Icons: [Lucide](https://lucide.dev) (ISC).
+Vendored AndroidX WebKit/annotation jars: Apache License 2.0 (Android Open
+Source Project).

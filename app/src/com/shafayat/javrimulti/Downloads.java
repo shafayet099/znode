@@ -85,6 +85,11 @@ public final class Downloads {
         // forever in the bubble and Downloads list.
         public long updated = 0;
         public boolean cancelRequested = false;
+        // v37: set when this entry is the app-update APK and the
+        // release notes carried a SHA-256; openEntry verifies the
+        // file against it (plus package/version/signer) before any
+        // install prompt. "" = no hash promised.
+        public String updateSha256 = "";
 
         JSONObject toJson() {
             JSONObject o = new JSONObject();
@@ -97,6 +102,7 @@ public final class Downloads {
                 o.put("created", created); o.put("finished", finished);
                 o.put("updated", updated);
                 o.put("cancelRequested", cancelRequested);
+                o.put("updateSha256", updateSha256);
             } catch (Exception ignored) { }
             return o;
         }
@@ -118,6 +124,7 @@ public final class Downloads {
             e.finished = o.optLong("finished", 0);
             e.updated = o.optLong("updated", e.created);
             e.cancelRequested = o.optBoolean("cancelRequested", false);
+            e.updateSha256 = o.optString("updateSha256", "");
             return e;
         }
 
@@ -317,7 +324,11 @@ public final class Downloads {
 
     public static String sanitizeName(String name) {
         if (name == null) name = "";
-        name = name.trim().replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_");
+        // Path separators, shell/glob chars, control chars and
+        // Unicode format chars (incl. bidi overrides like U+202E,
+        // which can visually spoof a file extension) all go.
+        name = name.trim().replaceAll(
+            "[\\\\/:*?\"<>|\\p{Cntrl}\\p{Cf}]", "_");
         while (name.startsWith(".")) name = name.substring(1);
         // v30: trailing dots/spaces get stripped by MediaStore /
         // filesystems, leaving list name != real file name.
@@ -363,13 +374,19 @@ public final class Downloads {
     public static String ensureExtension(String name, String mime) {
         name = sanitizeName(name);
         if (name.contains(".")) return name;
-        String ext = mime == null ? null
-            : MimeTypeMap.getSingleton().getExtensionFromMimeType(
-                mime.split(";")[0].trim());
+        String ext = null;
+        try {
+            ext = mime == null ? null
+                : MimeTypeMap.getSingleton().getExtensionFromMimeType(
+                    mime.split(";")[0].trim());
+        } catch (Throwable ignored) { }
         if (ext == null && "application/vnd.android.package-archive".equals(mime)) {
             ext = "apk";
         }
-        return ext == null ? name : name + "." + ext;
+        if (ext == null) return name;
+        // Appending must not push past the sanitize cap: re-cap
+        // preserving the extension just added.
+        return sanitizeName(name + "." + ext);
     }
 
     public static String mimeForName(String name, String fallback) {
@@ -379,8 +396,11 @@ public final class Downloads {
             if ("apk".equals(ext)) {
                 return "application/vnd.android.package-archive";
             }
-            String m = MimeTypeMap.getSingleton()
-                .getMimeTypeFromExtension(ext);
+            String m = null;
+            try {
+                m = MimeTypeMap.getSingleton()
+                    .getMimeTypeFromExtension(ext);
+            } catch (Throwable ignored) { }
             if (m != null) return m;
         }
         return fallback == null || fallback.isEmpty()
@@ -649,11 +669,11 @@ public final class Downloads {
         long lastCancelCheck = 0;
         int n;
         while ((n = in.read(buf)) > 0) {
-            sink.out.write(buf, 0, n);
-            e.downloaded += n;
-            if (e.downloaded > MAX_BYTES) {
+            if (e.downloaded + n > MAX_BYTES) {
                 throw new Exception("file larger than 100 MB limit");
             }
+            sink.out.write(buf, 0, n);
+            e.downloaded += n;
             long now = System.currentTimeMillis();
             if (now - lastCancelCheck > 500) {
                 lastCancelCheck = now;
@@ -892,12 +912,12 @@ public final class Downloads {
                     progress(ctx, e, true);
                 }
                 byte[] part = Base64.decode(b64, Base64.DEFAULT);
-                s.sink.out.write(part);
-                e.downloaded += part.length;
-                if (e.downloaded > MAX_BYTES) {
+                if (e.downloaded + part.length > MAX_BYTES) {
                     blobFail(ctx, id, "file larger than 100 MB limit");
                     return;
                 }
+                s.sink.out.write(part);
+                e.downloaded += part.length;
                 if (cancelWanted(ctx, id)) {
                     Sink sink = s.sink;
                     BLOB_SESSIONS.remove(id);
@@ -1046,6 +1066,18 @@ public final class Downloads {
         return e;
     }
 
+    /** v37: mark an entry as the update APK with the SHA-256 the
+     *  release notes promised ("" when none). Call right after
+     *  startHttp for an update download; openEntry then verifies
+     *  package + newer versionCode + signer + this hash before
+     *  showing any install prompt. */
+    public static void expectUpdate(Context ctx, String entryId,
+                                    String sha256) {
+        if (entryId == null || entryId.isEmpty()) return;
+        update(ctx, entryId, cur -> cur.updateSha256 =
+            sha256 == null ? "" : sha256.trim().toLowerCase(Locale.ROOT));
+    }
+
     /** v20: open/install a finished entry (shared by Downloads screen
      *  and floating bubble). Android confirms every APK install. */
     public static void openEntry(android.app.Activity act, Entry e) {
@@ -1068,6 +1100,33 @@ public final class Downloads {
                 return;
             }
         } catch (Throwable ignored) { }
+        if (e.isApk()) {
+            // v37: an APK claiming to be znode itself (or carrying
+            // a release-note SHA-256 expectation) must verify —
+            // package, newer versionCode, signer cert, file hash —
+            // before any install prompt. Other apps' APKs keep the
+            // old behaviour (Android asks, user decides).
+            final android.net.Uri openUri = uri;
+            UpdateCheck.verifyAsync(act, openUri, e.path, null,
+                e.updateSha256, v -> {
+                    if (act.isFinishing() || act.isDestroyed()) return;
+                    if (v.isZnode && !v.ok) {
+                        Ui.builder(act)
+                            .setTitle("Update did not verify")
+                            .setMessage(v.reason)
+                            .setPositiveButton("OK", null)
+                            .show();
+                        return;
+                    }
+                    launchOpen(act, e, openUri);
+                });
+            return;
+        }
+        launchOpen(act, e, uri);
+    }
+
+    private static void launchOpen(android.app.Activity act, Entry e,
+                                   android.net.Uri uri) {
         if (e.isApk() && android.os.Build.VERSION.SDK_INT >= 26
                 && !act.getPackageManager().canRequestPackageInstalls()) {
             Ui.builder(act)

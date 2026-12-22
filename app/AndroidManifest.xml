@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.shafayat.javrimulti"
-    android:versionCode="32"
-    android:versionName="32.0">
+    android:versionCode="40"
+    android:versionName="40.0">
 
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
 
@@ -18,7 +18,9 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="false"
-        android:allowBackup="false">
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules">
 
         <activity android:name=".MainActivity" android:exported="true"
             android:launchMode="singleTask"
@@ -48,6 +50,10 @@
         <activity android:name=".Slot6Activity" android:exported="false"
             android:process=":slot6" android:taskAffinity="com.shafayat.javrimulti.slot6"
             android:launchMode="singleTask" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|fontScale" />
+        <activity android:name=".ProfileLoginActivity" android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|fontScale" />
+
         <provider android:name=".ZnodeFileProvider"
             android:authorities="com.shafayat.javrimulti.files"
             android:exported="false"

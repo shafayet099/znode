@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# znode — scripted build, no Gradle/Android Studio. All tools free.
+# znode v40 — scripted build, no Gradle/Android Studio. All tools free.
 # Requires: JDK 17 (JAVA_HOME), Android SDK build-tools 34.0.0 + platform
 # android-34 (ANDROID_SDK), and ZNODE_KS_PASS for the signing keystore.
 set -euo pipefail
@@ -13,11 +13,16 @@ BT="$ANDROID_SDK/build-tools/34.0.0"
 ANDROID_JAR="$ANDROID_SDK/platforms/android-34/android.jar"
 OUT="$PWD/build"
 
-echo "== decode binary artwork (stored base64 so the repo stays text) =="
-find assets-base64 -name '*.b64' | while read -r f; do
+echo "== decode binary assets (stored base64 so the repo stays text) =="
+# artwork -> res/, vendored AndroidX jars -> deps/
+find assets-base64 -name '*.b64' ! -path 'assets-base64/deps/*' | while read -r f; do
   rel="${f#assets-base64/}"; rel="${rel%.b64}"
   mkdir -p "res/$(dirname "$rel")"
   base64 -d "$f" > "res/$rel"
+done
+mkdir -p deps
+for f in assets-base64/deps/*.jar.b64; do
+  base64 -d "$f" > "deps/$(basename "${f%.b64}")"
 done
 
 rm -rf "$OUT"
@@ -32,15 +37,16 @@ echo "== aapt2 link =="
 
 echo "== javac =="
 find src "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
-javac -encoding UTF-8 -source 11 -target 11 -classpath "$ANDROID_JAR" \
+javac -encoding UTF-8 -source 11 -target 11 -classpath "$ANDROID_JAR:$PWD/deps/webkit-classes.jar:$PWD/deps/annotation-1.8.1.jar:$PWD/deps/annotation-experimental-classes.jar" \
   -d "$OUT/classes" @"$OUT/sources.txt"
 
 echo "== d8 =="
 "$BT/d8" --min-api 28 --lib "$ANDROID_JAR" \
-  --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
+  --output "$OUT/dex" $(find "$OUT/classes" -name '*.class') \
+  "$PWD/deps/webkit-classes.jar" "$PWD/deps/annotation-experimental-classes.jar"
 
 echo "== package dex into apk =="
-cd "$OUT/dex" && zip -q "$OUT/app-unsigned.apk" classes.dex && cd "$OLDPWD"
+cd "$OUT/dex" && zip -q "$OUT/app-unsigned.apk" classes*.dex && cd "$OLDPWD"
 echo "== zipalign =="
 "$BT/zipalign" -f 4 "$OUT/app-unsigned.apk" "$OUT/app-aligned.apk"
 

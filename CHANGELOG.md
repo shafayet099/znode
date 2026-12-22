@@ -2,6 +2,45 @@
 
 Full build-by-build log was kept during development; this is the short version.
 
+- **v40** — team-link repair: a saved team-session link that redirects to
+  the main chat in the headless profile is now repaired once, before
+  anything is sent, into a fresh dedicated session (charter re-sent, real
+  thread id saved); invalid stored links are purged on upgrade. **In-app
+  self-test 8/8 passed on a real phone (2026-12-23)** — environment, team
+  Ask, repeat Ask, @Mention, Relay, download, dry update check, diagnostics.
+  APK SHA-256:
+  `38baace9aed6009a3fc22d11bc411c5173276b91ba99136cd6127406d629ebd1`.
+- **v39** — canary fix: the real Muse thread page has no `<main>` element,
+  so the pre-send canary now passes on `/thread/*` URL + empty composer +
+  no login markers + identity match; DOM shape is diagnostics-only.
+  Extraction stays fail-closed (history rejected, main chat never touched).
+- **v38** — in-app self-test: Developer mode → **Run self-test** runs 8
+  sequential checks (environment/identities, team Ask, repeat Ask,
+  @Mention, Relay, tiny download, dry update check, diagnostics codes)
+  with a redacted copy/share report. Headless-only, no auto-approve.
+- **v37** — hardening + extraction ladder + link repair: fail-closed
+  `MULTI_PROFILE` gate with readback, pre-send identity/selector canary,
+  renderer-crash handling on every WebView, persisted rounds (interrupted
+  rounds are reported, never auto-resent), backup/data-extraction rules
+  excluding all data, origin-scoped JS bridge (`muse.ai` only) with token
+  fallback, navigation allowlist, WebView debugging off, update
+  verification by package + versionCode + signer + SHA-256, filename
+  bidi-strip/cap, approval/logged-out/limit classification, dev cert
+  fingerprint + keystore-backup reminder.
+- **v36** — clean reply extraction: baseline + only the new assistant
+  bubble; old main-chat history dumped as a reply is rejected, main-chat
+  sends abort (fail-closed).
+- **v35** — profile identity guard: detected identity per migrated profile,
+  swap/reset when two agents were migrated into each other's sections.
+- **v34** — Phase 2 headless team engine: team delivery in isolated
+  WebView profiles (parallel Ask, sequential Relay), no screen-jumping,
+  one-time sign-in per agent via Settings → Team engine; legacy slot
+  logins/teams are never wiped, mixed rounds fall back with a plain note.
+  First real headless team Ask worked with clean bubbles.
+- **v33** — Developer mode: tap Settings logo/version 7× to unlock
+  probe/diagnostics; clean Settings for normal users; plain team phases,
+  retry-failed-member, precise timeouts.
+
 - **v32** — UI/UX polish pass: the "+" button opens a rounded **New**
   bottom sheet (**Add agent** with Lucide `user-plus`, **Make team** —
   renamed from "Create team" — with stacked agent avatars / Lucide `users`);

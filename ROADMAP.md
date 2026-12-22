@@ -12,16 +12,21 @@ Status is honest: built does not always mean phone-proven. See
 - Usage rings with real percentages
 - Owner name setting (defaults to **Owner**)
 - In-app "Check for updates" with precise behind/latest/ahead wording
+- Headless team engine (Ask / Relay / @Mention, no screen-jumping) with
+  identity guard, clean extraction, and team-link repair
+- Developer mode + one-tap in-app self-test — **8/8 passed on a real
+  phone, 2026-12-23**
 
 ## Built, still being proven on real phones
-- Team Ask / Relay / @Mention end-to-end reliability
-- Dedicated team-session auto-setup for every member
+- Headless team reliability across more devices / WebView versions
+  (self-test 8/8 on the developer's phone; more phones = more proof)
 - 7-day usage chart over longer use
-- v27 audit fixes (team races, download store, animation, UI polish)
-- v30 tester-simulation fixes, v31 wording audit and v32 UI polish on more devices
+- v27–v37 audit/hardening fixes on more devices
 
 ## Planned
-- Keep publishing signed APKs as GitHub Releases (v32.0 next)
+- Keep publishing signed APKs as GitHub Releases (v40.0 next)
+- Gradle migration as its own no-behaviour-change version, then retire
+  the legacy `:slot` processes after proven migration
 - More team-chat polish: reactions, pinned tasks, routing rules
 - Better first-run setup and recovery messages
 - Accessibility and small-screen layout pass

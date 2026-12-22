@@ -181,11 +181,11 @@ public final class TeamLinkStore {
     /** Fresh side chat before its first message: /thread/new.
      *  Identity is provisional until the URL matures to /thread/{id}. */
     public static boolean isNewSessionUrl(String url) {
-        if (url == null) return false;
+        if (!isSessionUrl(url)) return false;
         try {
-            List<String> segs = Uri.parse(url).getPathSegments();
-            return segs != null && segs.size() >= 2
-                && "new".equalsIgnoreCase(segs.get(segs.size() - 1));
+            String path = Uri.parse(url).getPath();
+            return "/thread/new".equalsIgnoreCase(
+                path == null ? "" : path);
         } catch (Throwable t) {
             return false;
         }
@@ -219,26 +219,60 @@ public final class TeamLinkStore {
         return true;
     }
 
-    /** A linkable dedicated session: real muse.ai page with a
-     *  session identity in the path — never home/login/generic. */
+    /** A linkable dedicated session: strict muse.ai
+     *  /thread/<id|new> only (v37). Main (muse.ai/), /chat/*,
+     *  /thread with no id, and every non-thread path are NOT
+     *  team sessions — a stored link like that is invalid and
+     *  must be cleared/repaired via auto-setup, never loaded,
+     *  sent into, or extracted from. */
     public static boolean isSessionUrl(String url) {
-        if (!SlotStore.isRestorableUrl(url)) return false;
-        try {
-            List<String> segs = Uri.parse(url).getPathSegments();
-            if (segs == null || segs.isEmpty()) return false;
-            if (segs.size() == 1) {
-                String s = segs.get(0).toLowerCase(Locale.ROOT);
-                return !(s.equals("chat") || s.equals("chats")
-                    || s.equals("new") || s.equals("home")
-                    || s.equals("session") || s.equals("sessions")
-                    || s.equals("settings") || s.equals("feed")
-                    || s.equals("goals") || s.equals("ideas")
-                    || s.equals("library") || s.equals("tasks"));
+        return ReplyExtractor.isTeamSessionUrl(url);
+    }
+
+    /** Clear a stored link whose URL is not a real /thread/*
+     *  session (main/non-thread). Returns true when one was
+     *  cleared, so the caller repairs via auto-setup fresh
+     *  side chat and saves the real thread id on success. */
+    public static boolean clearInvalid(Context ctx, String teamId,
+                                       int slot) {
+        JSONObject root = load(ctx);
+        JSONArray a = root == null ? null : root.optJSONArray("links");
+        if (a == null) return false;
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject l = a.optJSONObject(i);
+            if (l != null && teamId != null
+                    && teamId.equals(l.optString("teamId"))
+                    && l.optInt("slot") == slot
+                    && !isSessionUrl(l.optString("url"))) {
+                remove(ctx, teamId, slot);
+                Diagnostics.log("team-link cleared-invalid slot"
+                    + slot + " code=link-not-thread");
+                return true;
             }
-            return true;
-        } catch (Throwable t) {
-            return false;
         }
+        return false;
+    }
+
+    /** v40 upgrade cleanup: drop every stored link that is not
+     *  a real /thread/* session (main/non-thread). Such links
+     *  can never be used; the next round repairs via fresh
+     *  side chat. Returns how many were cleared. */
+    public static int purgeInvalid(Context ctx) {
+        final int[] cleared = {0};
+        mutate(ctx, kept -> {
+            for (int i = kept.length() - 1; i >= 0; i--) {
+                JSONObject l = kept.optJSONObject(i);
+                if (l != null && !isSessionUrl(l.optString("url"))) {
+                    kept.remove(i);
+                    cleared[0]++;
+                }
+            }
+        });
+        if (cleared[0] > 0) {
+            Diagnostics.log("team-link purge-invalid count="
+                + cleared[0] + " code=link-not-thread");
+        }
+        return cleared[0];
     }
 
     public static String normalize(String url) {

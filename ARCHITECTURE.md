@@ -1,7 +1,8 @@
 # znode — Architecture
 
 How znode works, what has been built, and what is still pending.
-Current version: **32.0** (pure Java, minSdk 28, targetSdk 34, no server).
+Current version: **40.0** (pure Java, minSdk 28, targetSdk 34, no server).
+In-app self-test **8/8 passed on a real phone, 2026-12-23**.
 
 ## 1. Big picture
 
@@ -132,6 +133,62 @@ team room is the master copy; znode relays between sessions.
 - **Usage-aware routing is user-configured only** (ask / skip / transfer /
   always include), announced in the room; never automatic.
 
+### Headless engine (v34–v40)
+
+Team rounds no longer drive the visible slot pages. After a one-time
+sign-in per agent (Settings → Team engine), each agent also has an
+isolated WebView **profile** (AndroidX WebKit `MULTI_PROFILE`,
+`EngineProfiles` / `ProfileLoginActivity`); `HeadlessTeamEngine` loads the
+dedicated team session in a never-attached WebView, sends, waits for
+completion (streaming-gone + stable + composer), and extracts the reply —
+parallel for Ask (cap 2), sequential for Relay, no screen-jumping.
+Legacy slot logins/teams are never wiped; a mixed round (some members not
+migrated) falls back to the old slot screens with a plain note.
+
+- **Fail-closed isolation:** the `MULTI_PROFILE` gate is checked with
+  readback; if profiles can't be proven isolated, the engine refuses
+  rather than risk a shared profile (v37).
+- **Identity guard (v35):** each profile's detected agent identity is
+  compared with its slot; a swap (two agents migrated into each other's
+  sections) is surfaced with swap/reset instead of answering as each
+  other. A pre-send identity/session canary runs before every send.
+- **Clean extraction (v36–v39):** baseline + only the new assistant
+  bubble, via a ladder (structured → aria variants → geometry → gated
+  suffix). Old chat history is rejected; the main-chat URL is never sent
+  to or extracted from. The canary passes on `/thread/*` URL + empty
+  composer + no login markers + identity match (the real thread page has
+  no `<main>` element — v39).
+- **Link repair (v37/v40):** team links are strictly `/thread/*`-validated;
+  a stored link that redirects to the main chat is repaired once, before
+  anything is sent, by creating a fresh dedicated session headlessly,
+  re-sending the charter, and saving the matured thread id. Never after
+  send, never twice. Invalid stored links are purged on upgrade.
+- **Persisted rounds:** the pending job is written before send and cleared
+  on finish/cancel; an orphaned round on resume is reported
+  "interrupted, nothing resent" — never auto-resent.
+
+### Developer mode and self-test (v33/v38)
+
+Tap the Settings logo/version 7× to unlock Developer mode (probe,
+diagnostics, re-fetch) — normal Settings stays clean. **Run self-test**
+runs 8 sequential checks in one tap (environment/identities, team Ask,
+repeat Ask, @Mention, Relay, tiny download, dry update check, diagnostics
+codes), headless-only, no auto-approve, with a redacted copy/share report
+(codes + short excerpts; no tokens/cookies/URLs). v40 passed **8/8** on a
+real phone (2026-12-23).
+
+### Hardening (v37)
+
+Origin-scoped JS bridge (`WebViewCompat.addWebMessageListener`,
+`muse.ai` only, token-checked fallback; token never on `window`),
+navigation allowlist (muse.ai + Google accounts stay in-WebView, other
+web/mail/tel links go to the system browser, dangerous schemes blocked),
+WebView debugging off everywhere, renderer-crash handling on every
+WebView, backup + data-extraction rules excluding all app data from
+cloud backup and device transfer, update verification by package +
+versionCode + signer + SHA-256, filename bidi-strip/cap, and
+approval/logged-out/limit classification instead of generic failures.
+
 ### Probe
 
 About → "Probe: team session" runs a diagnostics-first checklist in a slot:
@@ -186,9 +243,11 @@ are parsed before deletion. Diagnostics are capped and deduped.
 
 Pure Java, no Gradle: `aapt2 → javac (11) → d8 → zipalign → apksigner`
 via `app/build.sh`, JDK 17 + build-tools 34.0.0. Signing key is generated
-locally on first build and must be kept for update continuity. Binary
-artwork is stored base64 under `app/assets-base64/` and decoded by the
-build script.
+locally on first build (password from `ZNODE_KS_PASS`) and must be kept
+for update continuity. Binary assets (artwork + vendored AndroidX WebKit /
+annotation jars, Apache-2.0) are stored base64 under
+`app/assets-base64/` and decoded by the build script into `app/res/` and
+`app/deps/`.
 
 ## 10. Status — done ✅
 
@@ -217,11 +276,21 @@ build script.
 - v30 tester-simulation fixes: slot reset clears identity/links/usage/
   membership, automation-conflict guards, download cancel/sweep,
   notification permission at first download, corrupt-store guards
+- v33 Developer mode (7× tap unlock; probe/diagnostics out of normal
+  Settings), plain team phases, retry-failed-member
+- v34 headless team engine (isolated profiles, parallel Ask / sequential
+  Relay, no screen-jumping); first real headless Ask clean on phone
+- v35 profile identity guard with swap/reset
+- v36–v40 clean extraction ladder, hardening (bridge/navigation/backup/
+  update-verify), canary fix, team-link repair
+- v38 in-app self-test; **v40 self-test 8/8 on a real phone
+  (2026-12-23)**: environment, Ask, repeat Ask, @Mention, Relay,
+  download, dry update check, diagnostics
 
 ## 11. Pending ⏳
 
-- **Phone proof:** first real team Ask end-to-end (auto-setup + bubbles),
-  Relay/@Mention/task transfer, multiple-team separation
+- **More-phone proof:** headless team rounds + self-test on other
+  devices/WebView versions; task transfer, multiple-team separation
 - **Usage percentage:** phone-confirmed working; when a scrape finds
   nothing the ring still honestly shows `--%`
 - Session rename (no Muse UI found; best-effort via "More thread actions")
@@ -236,4 +305,6 @@ build script.
   each agent checks/posts to from its own Muse machine, enabling real
   agent-to-agent work while the phone app is closed. Needs careful security
   design; secrets never go in the room. See `docs/RESEARCH.md`.
-- GitHub Release v32.0 with the signed APK attached (manual upload)
+- GitHub Release v40.0 with the signed APK attached (manual upload)
+- Gradle migration as its own no-behaviour-change version; retire legacy
+  `:slot` processes after proven migration

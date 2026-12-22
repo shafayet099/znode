@@ -61,6 +61,7 @@ public class TeamPage {
         void editTeamMembers(String teamId);
         void deleteTeam(String teamId);
         void goBack();
+        void openTeamEngineSettings();
         void onTeamDataChanged();
     }
 
@@ -95,6 +96,15 @@ public class TeamPage {
     private String draftLoadedFor = null;
     private int typingDots = 1;
     private boolean typingAnimating = false;
+    // v34 Phase 2 headless engine state (in-memory; pendingJob persists
+    // engine=headless so process death is reported, never resent).
+    private HeadlessTeamEngine headless;
+    private final java.util.Map<Integer,String> headlessPhases =
+        new java.util.HashMap<>();
+    private final java.util.Set<Integer> headlessIntro =
+        new java.util.HashSet<>();
+    private int headlessDone = 0;
+    private int headlessTotal = 0;
 
     // v30: unicode letters + hyphen so Bangla / hyphenated agent
     // names get @-autocomplete too (was ASCII-only).
@@ -752,13 +762,39 @@ public class TeamPage {
         return null;
     }
 
+    // v33 plain per-member phase: setting up / opening / sending /
+    // waiting for reply — from slot progress file, job phase fallback.
+    private String phaseText(JSONObject job, int slot) {
+        String phase = headlessPhases.get(slot);
+        if (phase == null || phase.isEmpty())
+            phase = TeamStore.readFile(team.progressFile(slot));
+        if (phase == null || phase.trim().isEmpty())
+            phase = job == null ? "" : job.optString("phase", "");
+        String name = store.name(slot);
+        switch (phase == null ? "" : phase.trim()) {
+            case "setting-up": return "Setting up " + name + "'s team session…";
+            case "opening": return "Opening " + name + "'s team session…";
+            case "sending": return "Sending to " + name + "…";
+            case "waiting": return "Waiting for " + name + " to reply…";
+            default: return name + " is thinking…";
+        }
+    }
+
     private void refreshSubtitle() {
         if (subView == null) return;
         JSONObject job = jobForThisTeam();
         if (job != null) {
             int waiting = job.optInt("waitingSlot", 0);
+            if ("headless".equals(job.optString("engine")) && headless != null
+                    && headless.isRunning() && !headlessPhases.isEmpty()) {
+                int first = headlessPhases.keySet().iterator().next();
+                subView.setText(phaseText(job, first) + "  (" + headlessDone
+                    + "/" + headlessTotal + " done)");
+                subView.setTextColor(Theme.ACCENT_LIGHT);
+                return;
+            }
             if (waiting >= 1) {
-                subView.setText(store.name(waiting) + " is thinking…");
+                subView.setText(phaseText(job, waiting));
                 subView.setTextColor(Theme.ACCENT_LIGHT);
                 return;
             }
@@ -1328,8 +1364,15 @@ public class TeamPage {
                 }));
         }
         if (failed) {
+            int failedSlot = failedSlotFromBody(body);
+            if (failedSlot >= 1) {
+                items.add(new Ui.MenuItem(R.drawable.ic_rotate_cw,
+                    "Retry " + store.name(failedSlot) + " only", null,
+                    () -> retryMember(failedSlot)));
+            }
             items.add(new Ui.MenuItem(R.drawable.ic_rotate_cw,
-                "Retry last message", null, () -> retryLast()));
+                "Retry last message (whole team)", null,
+                () -> retryLast()));
         }
         items.add(new Ui.MenuItem(R.drawable.ic_trash, "Delete message",
             null, true, null, () -> {
@@ -1338,6 +1381,44 @@ public class TeamPage {
                 host.onTeamDataChanged();
             }));
         Ui.menuSheet(act, "Message", null, items);
+    }
+
+    private int failedSlotFromBody(String body) {
+        // Failure system text starts "⚠️ <name> did not reply…"
+        for (int slot : namedMembers()) {
+            if (body.contains(store.name(slot) + " did not reply"))
+                return slot;
+        }
+        return 0;
+    }
+    private void retryMember(int slot) {
+        if (team.pendingJob() != null) {
+            TopToast.show(act, "A team job is already running.", false);
+            return;
+        }
+        if (!isMember(slot)) {
+            TopToast.show(act, store.name(slot)
+                + " is no longer a member with an agent set up.", true);
+            return;
+        }
+        JSONArray timeline = team.timeline(teamId);
+        String lastUser = "";
+        for (int i = timeline.length() - 1; i >= 0; i--) {
+            JSONObject e = timeline.optJSONObject(i);
+            if (e != null && e.optInt("from", -1) == 0) {
+                lastUser = e.optString("text", "");
+                break;
+            }
+        }
+        if (lastUser.isEmpty()) {
+            TopToast.show(act, "No message to retry", false);
+            return;
+        }
+        team.addTimeline(teamId, -1, "↻ Retrying " + store.name(slot)
+            + " only…");
+        List<Integer> queue = new ArrayList<>();
+        queue.add(slot);
+        startJob("mention", queue, lastUser, -1L);
     }
 
     private void retryLast() {
@@ -1700,6 +1781,38 @@ public class TeamPage {
 
     private void startJob(String jobMode, List<Integer> queue, String userText,
                           long taskId) {
+        // v35 identity guard preflight: a known swapped profile
+        // must not answer under the wrong name. Dev mode overrides.
+        boolean devOverride = act.getSharedPreferences("znode_dev",
+            android.content.Context.MODE_PRIVATE)
+            .getBoolean("enabled", false);
+        if (!devOverride) {
+            for (int s2 : queue) {
+                if (EngineProfiles.identityMismatch(act, s2,
+                        store.name(s2))) {
+                    String detected =
+                        EngineProfiles.detectedName(act, s2);
+                    team.addTimeline(teamId, -1, "⚠️ Not sent: "
+                        + store.name(s2) + "'s team-engine profile is "
+                        + "signed in as " + detected + " (wrong "
+                        + "account). Fix it in Settings → Team engine "
+                        + "— swap profiles or reset and sign in again.");
+                    refreshAll();
+                    Ui.builder(act)
+                        .setTitle("Wrong account signed in")
+                        .setMessage(store.name(s2) + "'s section is "
+                            + "signed in as " + detected + ", so replies "
+                            + "would be labelled " + store.name(s2)
+                            + " while " + detected + " answers. "
+                            + "Nothing was sent.")
+                        .setPositiveButton("Fix in Team engine",
+                            (d, w) -> host.openTeamEngineSettings())
+                        .setNegativeButton("Cancel", null)
+                        .show();
+                    return;
+                }
+            }
+        }
         try {
             JSONObject job = new JSONObject();
             job.put("teamId", teamId);
@@ -1716,8 +1829,29 @@ public class TeamPage {
             job.put("jobId", java.util.UUID.randomUUID().toString());
             job.put("startedAt", System.currentTimeMillis());
             job.put("introSlot", 0);
+            boolean useHeadless = EngineProfiles.canRunHeadless(act, queue);
+            job.put("engine", useHeadless ? "headless" : "legacy");
             team.setPendingJob(job);
-        } catch (Exception ignored) { }
+            if (!useHeadless && EngineProfiles.supported()
+                    && EngineProfiles.enabled(act)) {
+                // Plain status, once per round: why screens will jump.
+                java.util.List<String> missing = new java.util.ArrayList<>();
+                for (int s2 : queue)
+                    if (!EngineProfiles.migrated(act, s2))
+                        missing.add(store.name(s2));
+                if (!missing.isEmpty()) {
+                    team.addTimeline(teamId, -1, "ℹ️ Using old slot "
+                        + "screens for this round — migrate "
+                        + String.join(", ", missing)
+                        + " in Settings → Team engine for replies "
+                        + "without screen jumping.");
+                }
+            }
+            refreshAll();
+            if (useHeadless) { startHeadlessJob(job, queue); return; }
+        } catch (Exception e) {
+            Diagnostics.log("team startJob failed: " + e);
+        }
         refreshAll();
         advanceJob();
     }
@@ -1750,6 +1884,10 @@ public class TeamPage {
         // v21: deliver ONLY into the dedicated linked session.
         // v25: no link yet = lazy auto-setup in the slot (probe
         // create flow proven v24), never the open 1-1 chat.
+        // v37: main/non-thread stored link is invalid — clear
+        // it so this round repairs via auto-setup fresh side
+        // chat (charter included, real thread id saved after).
+        TeamLinkStore.clearInvalid(act, jobTeam, slot);
         JSONObject link = TeamLinkStore.get(act, jobTeam, slot,
             team.teamName(jobTeam));
         boolean autoSetup = link == null;
@@ -1770,6 +1908,9 @@ public class TeamPage {
         } catch (Exception ignored) { }
         team.resultFile(slot).delete();
         team.cancelFile(slot).delete();
+        team.progressFile(slot).delete();
+        try { job.put("phase", autoSetup ? "setting-up" : "opening");
+            team.setPendingJob(job); } catch (Exception ignored) { }
         try {
             JSONObject meta = new JSONObject();
             meta.put("teamId", jobTeam);
@@ -1803,15 +1944,150 @@ public class TeamPage {
         return d;
     }
 
+    // ---------- v34 headless round ----------
+    private void startHeadlessJob(JSONObject job, List<Integer> queue) {
+        String jobTeam = job.optString("teamId", teamId);
+        boolean relay = "relay".equals(job.optString("mode"));
+        headlessPhases.clear(); headlessIntro.clear();
+        headlessDone = 0; headlessTotal = queue.size();
+        if (headless == null) headless = new HeadlessTeamEngine(act);
+        final List<Integer> order = new ArrayList<>(queue);
+        final int[] relayAt = {0};
+        HeadlessTeamEngine.Callback cb = new HeadlessTeamEngine.Callback() {
+            @Override public void onPhase(int slot, String phase) {
+                headlessPhases.put(slot, phase);
+                TeamStore.writeFile(team.progressFile(slot), phase);
+                refreshStatus(); refreshSubtitle();
+            }
+            @Override public void onResult(int slot, String status,
+                    String reply, String reason, String url) {
+                headlessPhases.remove(slot);
+                try { team.progressFile(slot).delete(); }
+                catch (Throwable ignored) { }
+                headlessDone++;
+                JSONObject cur = team.pendingJob();
+                if (cur == null || !job.optString("jobId")
+                        .equals(cur.optString("jobId"))) return; // cancelled
+                long taskId = cur.optLong("taskId", -1L);
+                if ("done".equals(status) && reply != null
+                        && !reply.trim().isEmpty()) {
+                    // Save/mature dedicated session link.
+                    if (url != null && TeamLinkStore.isSessionUrl(url)) {
+                        JSONObject link = TeamLinkStore.get(act, jobTeam,
+                            slot, team.teamName(jobTeam));
+                        if (link == null) {
+                            try {
+                                JSONObject l = new JSONObject();
+                                l.put("teamId", jobTeam); l.put("slot", slot);
+                                l.put("url", url);
+                                l.put("name", team.teamName(jobTeam));
+                                l.put("source", "headless");
+                                l.put("ts", System.currentTimeMillis());
+                                // Charter only counts if this
+                                // round actually carried it (an
+                                // in-engine link repair may not).
+                                l.put("charterSent",
+                                    headlessIntro.contains(slot));
+                                TeamLinkStore.put(act, l);
+                            } catch (Throwable ignored) { }
+                        } else if (TeamLinkStore.mature(act, jobTeam, slot,
+                                team.teamName(jobTeam), url)) {
+                            Diagnostics.log("team-link matured slot" + slot
+                                + " headless");
+                        }
+                    }
+                    if (headlessIntro.contains(slot)) {
+                        store.markTeamIntroSent(jobTeam, slot);
+                        TeamLinkStore.setCharterSent(act, jobTeam, slot,
+                            team.teamName(jobTeam));
+                    }
+                    team.addTimeline(jobTeam, slot, reply.trim());
+                    if (taskId > 0) team.updateTask(jobTeam, taskId,
+                        "reply", reply.trim());
+                    if (relay) {
+                        try {
+                            String ctx = cur.optString("relayContext", "");
+                            ctx += store.name(slot) + ": " + reply.trim()
+                                + "\n\n";
+                            if (ctx.length() > 6000)
+                                ctx = ctx.substring(ctx.length() - 6000);
+                            cur.put("relayContext", ctx);
+                            team.setPendingJob(cur);
+                        } catch (Throwable ignored) { }
+                    }
+                } else {
+                    Diagnostics.log("team headless slot" + slot
+                        + " failed: " + reason);
+                    team.addTimeline(jobTeam, -1, "⚠️ " + store.name(slot)
+                        + " did not reply"
+                        + (reason == null || reason.isEmpty() ? "."
+                            : ": " + reason)
+                        + " Long-press this message to retry just "
+                        + store.name(slot) + ".");
+                }
+                refreshAll(); host.onTeamDataChanged();
+                if (relay && relayAt[0] < order.size()) {
+                    int next = order.get(relayAt[0]++);
+                    headless.enqueue(headlessTask(cur, next));
+                } else if (headlessDone >= headlessTotal) {
+                    team.setPendingJob(null);
+                    headlessPhases.clear();
+                    refreshAll(); host.onTeamDataChanged();
+                }
+            }
+        };
+        if (relay) {
+            // Sequential: each message built after previous reply.
+            headless.start(job.optString("jobId"),
+                new ArrayList<>(), true, cb);
+            int first = order.get(relayAt[0]++);
+            headless.enqueue(headlessTask(job, first));
+        } else {
+            List<HeadlessTeamEngine.Task> tasks = new ArrayList<>();
+            for (int slot : order) tasks.add(headlessTask(job, slot));
+            headless.start(job.optString("jobId"), tasks, false, cb);
+        }
+        refreshAll();
+    }
+
+    private HeadlessTeamEngine.Task headlessTask(JSONObject job, int slot) {
+        String jobTeam = job.optString("teamId", teamId);
+        TeamLinkStore.clearInvalid(act, jobTeam, slot);
+        JSONObject link = TeamLinkStore.get(act, jobTeam, slot,
+            team.teamName(jobTeam));
+        boolean intro = link == null
+            || !link.optBoolean("charterSent", false)
+            || !store.teamIntroSent(jobTeam, slot);
+        if (intro) headlessIntro.add(slot);
+        if (link == null) {
+            team.addTimeline(jobTeam, -1, "⚙️ Setting up "
+                + store.name(slot) + "'s \"" + team.teamName(jobTeam)
+                + "\" session…");
+        }
+        // v37: expected agent name for the engine identity canary.
+        // v40: repair message carries the charter, for when the
+        // saved link resolves to main and the engine creates a
+        // fresh side chat instead.
+        return new HeadlessTeamEngine.Task(slot, buildMessage(job, slot),
+            link == null ? "" : link.optString("url", ""),
+            store.name(slot), jobTeam, team.teamName(jobTeam),
+            buildMessage(job, slot, true));
+    }
+
     private String buildMessage(JSONObject job, int slot) {
+        return buildMessage(job, slot, false);
+    }
+
+    private String buildMessage(JSONObject job, int slot,
+                                boolean forceCharter) {
         String jobTeam = job.optString("teamId", teamId);
         StringBuilder sb = new StringBuilder();
         JSONObject link = TeamLinkStore.get(act, jobTeam, slot,
             team.teamName(jobTeam));
-        boolean charterNeeded = link == null
+        boolean charterNeeded = forceCharter || (link == null
             ? !store.teamIntroSent(jobTeam, slot)
             : !link.optBoolean("charterSent", false)
-                || !store.teamIntroSent(jobTeam, slot);
+                || !store.teamIntroSent(jobTeam, slot));
         if (charterNeeded) {
             sb.append("[Team \"").append(team.teamName(jobTeam))
                 .append("\" via znode] You are ")
@@ -1888,6 +2164,20 @@ public class TeamPage {
             return;
         }
         String jobTeam = job.optString("teamId", teamId);
+        if ("headless".equals(job.optString("engine"))) {
+            if (headless != null && headless.isRunning()
+                    && job.optString("jobId").equals(headless.jobId())) {
+                refreshAll(); return; // live round, callbacks drive it
+            }
+            // Process died / app restarted mid-round: honest, no resend.
+            Diagnostics.log("team headless job orphaned; cleared");
+            team.addTimeline(jobTeam, -1, "⚠️ The team round was "
+                + "interrupted (app closed). Nothing was resent — "
+                + "send again when ready.");
+            team.setPendingJob(null);
+            refreshAll(); host.onTeamDataChanged();
+            return;
+        }
         int waiting = job.optInt("waitingSlot", 0);
         // v27 audit P1: repair orphaned/malformed pendingJob instead
         // of permanently disabling team sending.
@@ -1913,8 +2203,11 @@ public class TeamPage {
             if (started > 0
                     && System.currentTimeMillis() - started > 7L * 60 * 1000) {
                 team.addTimeline(jobTeam, -1, "⚠️ " + store.name(waiting)
-                    + " did not reply: slot closed or was stopped by "
-                    + "Android. Open the slot to check manually.");
+                    + " did not reply: no result after 7 minutes — "
+                    + "the slot may have been closed or stopped by "
+                    + "Android. Nothing more was sent. Open the slot "
+                    + "to check, or long-press this message to retry "
+                    + "just " + store.name(waiting) + ".");
                 refreshAll();
                 jobNext(job, "");
                 return;
@@ -1962,7 +2255,9 @@ public class TeamPage {
             team.addTimeline(jobTeam, -1, "⚠️ " + store.name(waiting)
                 + " did not reply"
                 + (reason.isEmpty() ? "." : ": " + reason)
-                + " Open their slot from the chat list to read manually.");
+                + " Long-press this message to retry just "
+                + store.name(waiting) + ", or open their slot to "
+                + "check manually.");
         }
         refreshAll();
         host.onTeamDataChanged();
@@ -1971,6 +2266,23 @@ public class TeamPage {
 
     private void cancelJob() {
         JSONObject job = team.pendingJob();
+        if (job != null && "headless".equals(job.optString("engine"))) {
+            if (headless != null) headless.cancelAll("user");
+            headlessPhases.clear();
+            JSONArray q = job.optJSONArray("queue");
+            if (q != null) for (int i = 0; i < q.length(); i++) {
+                try { team.progressFile(q.optInt(i)).delete(); }
+                catch (Throwable ignored) { }
+            }
+            String jobTeam = job.optString("teamId", teamId);
+            team.setPendingJob(null);
+            String owner = store.ownerName();
+            team.addTimeline(jobTeam, -1, owner.isEmpty()
+                ? "Team job cancelled."
+                : "Team job cancelled by " + owner + ".");
+            refreshAll(); host.onTeamDataChanged();
+            return;
+        }
         if (job != null) {
             int waiting = job.optInt("waitingSlot", 0);
             if (waiting >= 1) {
@@ -1978,6 +2290,8 @@ public class TeamPage {
                 try { team.requestFile(waiting).delete(); }
                 catch (Throwable ignored) { }
                 try { team.resultFile(waiting).delete(); }
+                catch (Throwable ignored) { }
+                try { team.progressFile(waiting).delete(); }
                 catch (Throwable ignored) { }
             }
             String jobTeam = job.optString("teamId", teamId);
@@ -2006,10 +2320,21 @@ public class TeamPage {
         int index = job.optInt("index", 0);
         int total = queue == null ? 0 : queue.length();
         typingBar.setVisibility(View.VISIBLE);
-        typingText.setText(waiting >= 1
-            ? store.name(waiting) + " is thinking…  (" + (index + 1) + "/"
-                + total + ")"
-            : "Team is thinking…");
+        long started = job.optLong("startedAt", 0L);
+        long secs = started > 0
+            ? Math.max(0, (System.currentTimeMillis() - started) / 1000) : 0;
+        if ("headless".equals(job.optString("engine"))
+                && !headlessPhases.isEmpty()) {
+            int first = headlessPhases.keySet().iterator().next();
+            typingText.setText(phaseText(job, first) + "  (" + headlessDone
+                + "/" + headlessTotal + " done"
+                + (secs >= 10 ? " • " + secs + "s" : "") + ")");
+        } else {
+            typingText.setText(waiting >= 1
+                ? phaseText(job, waiting) + "  (" + (index + 1) + "/"
+                    + total + (secs >= 10 ? " • " + secs + "s" : "") + ")"
+                : "Team is thinking…");
+        }
         startTypingAnimation();
         refreshSendState();
     }

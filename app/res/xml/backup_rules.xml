@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v37: exclude EVERYTHING from Auto Backup (allowBackup=false
+     already; this is belt-and-braces so cookies/WebView storage,
+     slot logins, team data and settings can never be backed up
+     even if allowBackup is flipped later). -->
+<full-backup-content>
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="external" path="." />
+</full-backup-content>

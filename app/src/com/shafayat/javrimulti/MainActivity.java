@@ -105,6 +105,13 @@ public class MainActivity extends Activity implements TeamPage.Host {
     private View updateRowView;
     private boolean updateChecking = false;
     private String updateWatchId = "";
+    // v33 developer mode: hidden until version/logo tapped 7x.
+    private LinearLayout devSection;
+    private android.widget.Switch devToggle;
+    private boolean devToggleSyncing = false;
+    private int devTapCount = 0;
+    private TextView engineDetailView;
+    private long devTapLastAt = 0L;
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -1515,6 +1522,9 @@ public class MainActivity extends Activity implements TeamPage.Host {
         psub.setLineSpacing(0, 1.3f);
         ptexts.addView(psub);
         profile.addView(ptexts);
+        // v33 secret move: tap logo/version header 7 times.
+        profile.setClickable(true);
+        profile.setOnClickListener(v -> onDevTap());
         col.addView(profile);
 
         // v32: user controls first, manuals tucked into Guides.
@@ -1540,15 +1550,45 @@ public class MainActivity extends Activity implements TeamPage.Host {
         // v18 usage rings toggle (default on).
         col.addView(buildUsageToggleRow());
 
+        // v34 Phase 2: headless team engine migration.
+        TextView[] engineDetailOut = new TextView[1];
+        View engineRow = settingsActionRow(R.drawable.ic_zap, "Team engine",
+            EngineProfiles.statusLine(this),
+            v -> showTeamEngineSheet(), engineDetailOut);
+        engineDetailView = engineDetailOut[0];
+        col.addView(engineRow);
+
         // v32: all manuals live in one Guides folder.
         col.addView(settingsActionRow(R.drawable.ic_book_open, "Guides",
             "How slots, logins, teams and profiles work — "
             + "open only when you need them.",
             v -> showGuidesSheet()));
 
-        col.addView(Ui.sectionHeader(this, "Advanced"));
-        // v18 session probe (diagnostics-first, manual).
-        col.addView(settingsActionRow(R.drawable.ic_activity, "Probe: team session",
+        // v33: Advanced = Developer section, hidden by default.
+        devSection = new LinearLayout(this);
+        devSection.setOrientation(LinearLayout.VERTICAL);
+        devSection.addView(Ui.sectionHeader(this, "Developer"));
+        devSection.addView(buildDevToggleRow());
+        devSection.addView(buildSigningFingerprintRow());
+        devSection.addView(buildEngineToggleRow());
+        // v38: one-tap self-test so the owner stops hand-testing
+        // every build (Ask/repeat/@Mention/Relay/download/update).
+        devSection.addView(settingsActionRow(R.drawable.ic_list_checks,
+            "Run self-test",
+            "One tap checks environment, team Ask twice, @Mention, "
+            + "Relay, a tiny download and updates, then shows a "
+            + "pass/fail report to screenshot or share. Sends 4 "
+            + "short test messages to your team agents.",
+            v -> SelfTest.confirmAndRun(this, store, teamStore)));
+        devSection.addView(settingsActionRow(R.drawable.ic_rotate_cw,
+            "Re-fetch names & pics",
+            "Clear fetched identity pics so each slot re-grabs its "
+            + "agent name and avatar next time it opens. Logins and "
+            + "manual names/pics are kept.",
+            v -> refetchIdentities()));
+        // v18 session probe (diagnostics-first, manual; dev only
+        // until team chat is phone-proven, then remove).
+        devSection.addView(settingsActionRow(R.drawable.ic_activity, "Probe: team session",
             "Test whether znode can create, rename, save and reopen a "
             + "dedicated team session in one agent's account — with a "
             + "live checklist. The probe message is sent only into a "
@@ -1620,12 +1660,304 @@ public class MainActivity extends Activity implements TeamPage.Host {
         probeStatusView.setBackground(probeBg);
         probeStatusView.setPadding(dp(12), dp(10), dp(12), dp(10));
         diagSection.addView(probeStatusView);
-        col.addView(diagSection);
+        devSection.addView(diagSection);
+        devSection.setVisibility(devModeEnabled() ? View.VISIBLE : View.GONE);
+        col.addView(devSection);
 
         sv.addView(col);
         return sv;
     }
 
+
+    // ---------- v33 developer mode ----------
+    private boolean devModeEnabled() {
+        return getSharedPreferences("znode_dev", MODE_PRIVATE)
+            .getBoolean("enabled", false);
+    }
+    private void setDevMode(boolean on) {
+        getSharedPreferences("znode_dev", MODE_PRIVATE).edit()
+            .putBoolean("enabled", on).apply();
+        if (devSection != null) devSection.setVisibility(
+            on ? View.VISIBLE : View.GONE);
+        if (devToggle != null && devToggle.isChecked() != on) {
+            devToggleSyncing = true; devToggle.setChecked(on);
+            devToggleSyncing = false;
+        }
+        Diagnostics.log("dev-mode " + (on ? "enabled" : "disabled"));
+    }
+    private void onDevTap() {
+        if (devModeEnabled()) {
+            TopToast.show(this, "Developer mode is already on", false);
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - devTapLastAt > 3000) devTapCount = 0;
+        devTapLastAt = now;
+        devTapCount++;
+        int left = 7 - devTapCount;
+        if (left <= 0) {
+            devTapCount = 0;
+            setDevMode(true);
+            TopToast.show(this, "Developer mode on — probe & diagnostics "
+                + "are at the bottom of Settings", false);
+            refreshDiagnostics();
+        } else if (left <= 4) {
+            TopToast.show(this, left + (left == 1 ? " step" : " steps")
+                + " away from developer mode", false);
+        }
+    }
+    private View buildDevToggleRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView t = new TextView(this);
+        t.setText("Developer mode"); t.setTextColor(Color.WHITE);
+        t.setTextSize(16); texts.addView(t);
+        TextView d = new TextView(this);
+        d.setText("Probe, diagnostics and re-fetch tools. Turn off "
+            + "for the clean normal Settings.");
+        d.setTextColor(MUTED); d.setTextSize(13);
+        d.setLineSpacing(0, 1.3f); texts.addView(d);
+        row.addView(texts);
+        devToggle = new android.widget.Switch(this);
+        devToggle.setChecked(devModeEnabled());
+        devToggle.setOnCheckedChangeListener((b, on) -> {
+            if (devToggleSyncing) return;
+            setDevMode(on);
+            TopToast.show(this, on ? "Developer mode on"
+                : "Developer mode off — Settings is clean again", false);
+        });
+        row.addView(devToggle);
+        return row;
+    }
+    // v37 dev only: signer cert SHA-256 fingerprint (read from
+    // PackageManager at runtime, no keystore access) so a release
+    // APK's signer can be compared by eye, plus the backup rule.
+    private View buildSigningFingerprintRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(16), dp(12), dp(16), dp(12));
+        TextView t = new TextView(this);
+        t.setText("Signing cert SHA-256");
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(16);
+        row.addView(t);
+        String fp = UpdateCheck.ownSignerFingerprint(this);
+        TextView d = new TextView(this);
+        d.setText((fp.isEmpty() ? "Could not read signing info." : fp)
+            + "\nBack up signing keystore in 2+ places \u2014 loss "
+            + "ends install-over updates.");
+        d.setTextColor(MUTED);
+        d.setTextSize(12);
+        d.setTypeface(Typeface.MONOSPACE);
+        d.setTextIsSelectable(true);
+        d.setLineSpacing(0, 1.35f);
+        d.setPadding(0, dp(3), 0, 0);
+        row.addView(d);
+        return row;
+    }
+    private void refetchIdentities() {
+        int cleared = 0;
+        for (int slot = 1; slot <= SlotStore.SLOT_COUNT; slot++) {
+            try {
+                if (store.identityFile(slot).delete()) cleared++;
+            } catch (Throwable ignored) { }
+        }
+        Diagnostics.log("dev identity refetch cleared=" + cleared);
+        TopToast.show(this, "Fetched names/pics cleared for " + cleared
+            + " slot(s) — open each agent to re-fetch", false);
+        buildGrid();
+    }
+
+    // ---------- v34 team engine ----------
+    private void refreshEngineRow() {
+        if (engineDetailView != null)
+            engineDetailView.setText(EngineProfiles.statusLine(this));
+    }
+
+    private void showTeamEngineSheet() {
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        int migratedNamed = 0;
+        for (int slot = 1; slot <= SlotStore.SLOT_COUNT; slot++) {
+            if (!store.isNamedAgent(slot)) continue;
+            final int s2 = slot;
+            boolean done = EngineProfiles.migrated(this, slot);
+            if (done) migratedNamed++;
+            String detected = EngineProfiles.detectedName(this, slot);
+            boolean mismatch = EngineProfiles.identityMismatch(
+                this, slot, store.name(slot));
+            AvatarView av = new AvatarView(this);
+            av.setAgent(store.avatarBitmap(slot), store.name(slot), slot,
+                store.color(slot), false);
+            av.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+            String sub;
+            if (!done) {
+                sub = "Migrate: sign in once, teams/settings kept.";
+            } else if (mismatch) {
+                sub = "⚠️ Signed in as " + detected + " — wrong account? "
+                    + "Tap to swap or reset.";
+            } else if (!detected.isEmpty()) {
+                sub = "✓ migrated · signed in as " + detected
+                    + ". Tap for options.";
+            } else {
+                sub = "✓ migrated · identity not verified. "
+                    + "Tap for options.";
+            }
+            items.add(new Ui.MenuItem(0,
+                store.name(slot) + (done ? "  ✓ migrated" : ""),
+                sub, mismatch, av, () -> {
+                    if (EngineProfiles.migrated(this, s2))
+                        showProfileOptions(s2);
+                    else openProfileLogin(s2);
+                }));
+        }
+        if (items.isEmpty()) {
+            TopToast.show(this, "Add an agent first, then migrate it here.",
+                false);
+            return;
+        }
+        if (migratedNamed >= 2) {
+            items.add(new Ui.MenuItem(R.drawable.ic_users,
+                "Swap two profiles",
+                "Logged into each other's sections? Exchange profile "
+                + "assignments — no re-login needed.",
+                () -> pickSwapFirst()));
+        }
+        Ui.menuSheet(this, "Team engine",
+            EngineProfiles.statusLine(this), items);
+    }
+
+    private void openProfileLogin(int slot) {
+        Intent i = new Intent(this, ProfileLoginActivity.class);
+        i.putExtra("slot", slot);
+        i.putExtra("name", store.name(slot));
+        startActivity(i);
+    }
+
+    // v35: per-agent profile options (identity guard fixes).
+    private void showProfileOptions(int slot) {
+        String detected = EngineProfiles.detectedName(this, slot);
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        items.add(new Ui.MenuItem(R.drawable.ic_rotate_cw,
+            "Sign in again",
+            "Re-check who is signed into " + store.name(slot)
+            + "'s section.", () -> openProfileLogin(slot)));
+        items.add(new Ui.MenuItem(R.drawable.ic_users,
+            "Swap with another agent",
+            "Exchange this profile with another migrated agent.",
+            () -> pickSwapPartner(slot)));
+        items.add(new Ui.MenuItem(R.drawable.ic_trash,
+            "Reset profile login",
+            "Clear this profile's sign-in only. Old slot login, teams "
+            + "and settings are untouched.",
+            true, null, () -> Ui.builder(this)
+                .setTitle("Reset " + store.name(slot)
+                    + "'s profile login?")
+                .setMessage("This clears the team-engine sign-in for "
+                    + store.name(slot) + " so you can sign in with the "
+                    + "right account. The old slot login and everything "
+                    + "else stay untouched.")
+                .setPositiveButton("Reset", (d, w) -> {
+                    EngineProfiles.resetProfile(this, slot);
+                    refreshEngineRow();
+                    TopToast.show(this, store.name(slot)
+                        + " profile reset — tap the agent to sign in "
+                        + "with the right account", false);
+                    showTeamEngineSheet();
+                })
+                .setNegativeButton("Cancel", null).show()));
+        Ui.menuSheet(this, store.name(slot) + " profile",
+            detected.isEmpty() ? "Identity not verified yet."
+                : "Signed in as " + detected + ".", items);
+    }
+
+    private void pickSwapFirst() {
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        for (int slot = 1; slot <= SlotStore.SLOT_COUNT; slot++) {
+            if (!store.isNamedAgent(slot)
+                    || !EngineProfiles.migrated(this, slot)) continue;
+            final int s2 = slot;
+            items.add(new Ui.MenuItem(R.drawable.ic_users,
+                store.name(slot), swapSubtitle(slot),
+                () -> pickSwapPartner(s2)));
+        }
+        Ui.menuSheet(this, "Swap profiles",
+            "Pick the first agent.", items);
+    }
+
+    private String swapSubtitle(int slot) {
+        String detected = EngineProfiles.detectedName(this, slot);
+        return detected.isEmpty() ? "Identity not verified"
+            : "Signed in as " + detected;
+    }
+
+    private void pickSwapPartner(int first) {
+        java.util.List<Ui.MenuItem> items = new java.util.ArrayList<>();
+        for (int slot = 1; slot <= SlotStore.SLOT_COUNT; slot++) {
+            if (slot == first || !store.isNamedAgent(slot)
+                    || !EngineProfiles.migrated(this, slot)) continue;
+            final int s2 = slot;
+            items.add(new Ui.MenuItem(R.drawable.ic_users,
+                "Swap " + store.name(first) + " ↔ " + store.name(slot),
+                swapSubtitle(slot), () -> Ui.builder(this)
+                    .setTitle("Swap profiles?")
+                    .setMessage(store.name(first) + " and "
+                        + store.name(s2) + " exchange team-engine "
+                        + "profiles. No re-login; old slot logins, "
+                        + "teams and settings are untouched.")
+                    .setPositiveButton("Swap", (d, w) -> {
+                        EngineProfiles.swapProfiles(this, first, s2);
+                        refreshEngineRow();
+                        TopToast.show(this, "Profiles swapped: "
+                            + store.name(first) + " ↔ "
+                            + store.name(s2) + " ✓", false);
+                        showTeamEngineSheet();
+                    })
+                    .setNegativeButton("Cancel", null).show()));
+        }
+        if (items.isEmpty()) {
+            TopToast.show(this, "Migrate another agent first, then swap.",
+                false);
+            return;
+        }
+        Ui.menuSheet(this, "Swap " + store.name(first) + " with…",
+            swapSubtitle(first), items);
+    }
+
+    private View buildEngineToggleRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView t = new TextView(this);
+        t.setText("Headless team engine"); t.setTextColor(Color.WHITE);
+        t.setTextSize(16); texts.addView(t);
+        TextView d = new TextView(this);
+        d.setText("On: migrated agents reply in the team room (parallel, "
+            + "max 2). Off: old slot-screen path for every round.");
+        d.setTextColor(MUTED); d.setTextSize(13);
+        d.setLineSpacing(0, 1.3f); texts.addView(d);
+        row.addView(texts);
+        android.widget.Switch sw = new android.widget.Switch(this);
+        sw.setChecked(EngineProfiles.enabled(this));
+        sw.setOnCheckedChangeListener((b, on) -> {
+            EngineProfiles.setEnabled(this, on);
+            refreshEngineRow();
+            TopToast.show(this, on ? "Headless team engine on"
+                : "Headless off — team rounds use old slot screens", false);
+        });
+        row.addView(sw);
+        return row;
+    }
 
     // v32: Guides folder — manuals as expandable sub-sections in
     // their own sheet, out of the main settings list.
@@ -1799,6 +2131,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         try { teamPage.onResumeCheck(); } catch (Throwable e) {
             Diagnostics.log("team onResumeCheck failed: " + e);
         }
+        refreshEngineRow();
         if ("about".equals(currentTab)) refreshDiagnostics();
         if ("downloads".equals(currentTab)) {
             refreshDownloads();
@@ -1892,6 +2225,11 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     // v10 TeamPage.Host: normal-chat header back + info-sheet actions.
     @Override public void goBack() { showPage("slots"); }
+
+    @Override public void openTeamEngineSettings() {
+        showPage("about");
+        showTeamEngineSheet();
+    }
 
     @Override public void renameTeam(String teamId) { renameTeamDialog(teamId); }
 
@@ -2611,6 +2949,10 @@ public class MainActivity extends Activity implements TeamPage.Host {
             "znode/" + UpdateCheck.currentVersion(this), null,
             "application/vnd.android.package-archive",
             rel.apkSizeExact ? rel.apkSize : -1, rel.apkName, false);
+        // v37: verify the release-note SHA-256 (when promised) in
+        // Downloads.openEntry before any install prompt.
+        Downloads.expectUpdate(this, e.id,
+            UpdateCheck.expectedSha256(rel.notes));
         updateWatchId = e.id;
         if (downloadBubble != null) downloadBubble.poke("update-start");
         setUpdateDetail("Downloading znode v" + rel.version

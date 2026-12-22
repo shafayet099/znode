@@ -4,6 +4,7 @@
 *.idsig
 app/build/
 toolchain/
-# decoded binary artwork (source of truth: app/assets-base64/)
+# decoded binary assets (source of truth: app/assets-base64/)
+app/deps/*.jar
 app/res/drawable-nodpi/*.png
 app/res/mipmap-*/ic_launcher*.png

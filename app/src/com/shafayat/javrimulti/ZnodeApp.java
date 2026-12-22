@@ -20,7 +20,21 @@ public class ZnodeApp extends Application {
     @Override public void onCreate() {
         super.onCreate();
         Diagnostics.init(this);
+        // v40: clear bad (main/non-thread) team links once per
+        // main-process start; rounds repair via fresh side chat.
+        try {
+            String proc = Application.getProcessName();
+            if (proc == null || proc.indexOf(':') < 0) {
+                TeamLinkStore.purgeInvalid(this);
+            }
+        } catch (Throwable ignored) { }
         setSlotSuffixOnce();
+        // v37: WebView remote debugging explicitly OFF in every
+        // process (main + slots), after the data-directory suffix
+        // is set so slot logins are unaffected. Creation sites also
+        // repeat this defensively.
+        try { WebView.setWebContentsDebuggingEnabled(false); }
+        catch (Throwable ignored) { }
     }
 
     private void setSlotSuffixOnce() {

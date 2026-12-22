@@ -1,6 +1,10 @@
 package com.shafayat.javrimulti;
 
 import android.content.Context;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -8,12 +12,18 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -647,5 +657,301 @@ public final class UpdateCheck {
             return new Result(Kind.ERROR, null,
                 "Could not read the latest release info.");
         }
+    }
+
+    // ---------- v37: downloaded-APK verification ----------
+    // Size alone never proves an update is ours. Before any install
+    // prompt for an APK claiming to be znode, verify: package name,
+    // versionCode strictly newer than installed, signer certificate
+    // SHA-256 set identical to the installed app's, and — when the
+    // release notes carry a SHA-256 — the file hash itself. Any
+    // mismatch refuses with a plain reason; Android's own installer
+    // check stays as the second line, not the only one.
+
+    static final String EXPECTED_PACKAGE = "com.shafayat.javrimulti";
+    private static final long MAX_APK_BYTES = 100L * 1024 * 1024;
+
+    public static final class Verification {
+        public boolean ok = false;
+        /** True when the file is (or claims to be) znode itself, so
+         *  a refusal must block install; false = some other app's
+         *  APK, which the user may still install as before. */
+        public boolean isZnode = false;
+        public String reason = "";      // plain, user-facing refusal
+        public String code = "";        // diagnostics code only
+        public String packageName = "";
+        public long versionCode = -1;
+        public String sha256 = "";      // of the downloaded file
+    }
+
+    public interface VerifyCallback { void onVerified(Verification v); }
+
+    /** Async wrapper: copy+hash off the UI thread, callback on main. */
+    public static void verifyAsync(Context ctx, Uri uri, String path,
+                                   Release rel, String expectedSha256,
+                                   VerifyCallback cb) {
+        Context app = ctx.getApplicationContext();
+        Handler main = new Handler(Looper.getMainLooper());
+        new Thread(() -> {
+            Verification v = verifyDownloadedApk(app, uri, path, rel,
+                expectedSha256);
+            main.post(() -> cb.onVerified(v));
+        }, "znode-update-verify").start();
+    }
+
+    /**
+     * Synchronous verification (call off the UI thread). uri is a
+     * MediaStore content:// URI and/or path a plain file path.
+     * rel/expectedSha256 may be null (Downloads-screen tap with no
+     * release context: package/version/signer still verified).
+     */
+    public static Verification verifyDownloadedApk(Context ctx, Uri uri,
+            String path, Release rel, String expectedSha256) {
+        Verification v = new Verification();
+        File tmp = null;
+        try {
+            File apk;
+            if (path != null && !path.isEmpty()
+                    && new File(path).isFile()) {
+                apk = new File(path);
+                if (apk.length() > MAX_APK_BYTES) {
+                    return refuse(v, true, "too-large",
+                        "This file is larger than znode's 100 MB "
+                        + "download limit, so it will not be installed.");
+                }
+                v.sha256 = sha256Hex(new FileInputStream(apk));
+            } else if (uri != null) {
+                // getPackageArchiveInfo needs a real file path, so
+                // stage the MediaStore copy in cache (bounded,
+                // hashed while copying, deleted afterwards).
+                tmp = new File(ctx.getCacheDir(), "update-verify.apk");
+                try (InputStream in = ctx.getContentResolver()
+                        .openInputStream(uri)) {
+                    if (in == null) throw new IOException("no stream");
+                    v.sha256 = copyAndHash(in, tmp);
+                }
+                apk = tmp;
+            } else {
+                return refuse(v, true, "missing",
+                    "The downloaded file could not be found, so "
+                    + "nothing will be installed.");
+            }
+
+            PackageManager pm = ctx.getPackageManager();
+            PackageInfo archive = pm.getPackageArchiveInfo(
+                apk.getAbsolutePath(),
+                PackageManager.GET_SIGNING_CERTIFICATES);
+            if (archive == null || archive.packageName == null) {
+                // Not a readable APK at all. If the caller expected
+                // a znode update, refuse; otherwise let Android
+                // show its own error for other files as before.
+                v.isZnode = rel != null;
+                return refuse(v, v.isZnode, "unreadable",
+                    "This file is not a readable APK, so it will "
+                    + "not be installed.");
+            }
+            v.packageName = archive.packageName;
+            v.versionCode = archive.getLongVersionCode();
+            boolean expectUpdate = rel != null
+                || (expectedSha256 != null && !expectedSha256.isEmpty());
+            v.isZnode = EXPECTED_PACKAGE.equals(archive.packageName)
+                || expectUpdate;
+            if (!EXPECTED_PACKAGE.equals(archive.packageName)
+                    || !ctx.getPackageName().equals(archive.packageName)) {
+                if (!expectUpdate) {
+                    // Some other app's APK from Downloads: not an
+                    // update, not ours to block.
+                    v.ok = true;
+                    v.code = "other-package";
+                    return v;
+                }
+                return refuse(v, true, "package-mismatch",
+                    "This APK is for a different app ("
+                    + archive.packageName + "), not znode, so it "
+                    + "will not be installed as an update.");
+            }
+
+            PackageInfo installed = pm.getPackageInfo(
+                ctx.getPackageName(),
+                PackageManager.GET_SIGNING_CERTIFICATES);
+            long installedCode = installed.getLongVersionCode();
+            if (v.versionCode <= installedCode) {
+                return refuse(v, true, "not-newer",
+                    "This znode APK is not newer than the installed "
+                    + "app (version code " + v.versionCode
+                    + " vs installed " + installedCode
+                    + "), so it will not be installed.");
+            }
+
+            Set<String> archiveSigners = signerFingerprints(archive);
+            Set<String> installedSigners = signerFingerprints(installed);
+            if (archiveSigners.isEmpty() || installedSigners.isEmpty()
+                    || !archiveSigners.equals(installedSigners)) {
+                return refuse(v, true, "signer-mismatch",
+                    "This APK was not signed with znode's signing "
+                    + "key, so it will not be installed. Only "
+                    + "install updates from the official release.");
+            }
+
+            String want = expectedSha256;
+            if ((want == null || want.isEmpty()) && rel != null) {
+                want = expectedSha256(rel.notes);
+            }
+            if (want != null && !want.isEmpty()
+                    && !want.equalsIgnoreCase(v.sha256)) {
+                return refuse(v, true, "sha256-mismatch",
+                    "The downloaded file's SHA-256 does not match "
+                    + "the release notes, so it will not be "
+                    + "installed. Try downloading it again.");
+            }
+
+            v.ok = true;
+            v.code = "verified";
+            Diagnostics.log("update-verify ok versionCode="
+                + v.versionCode);
+            return v;
+        } catch (Throwable t) {
+            Diagnostics.log("update-verify failed code=exception");
+            return refuse(v, rel != null, "exception",
+                "The downloaded APK could not be verified, so it "
+                + "will not be installed.");
+        } finally {
+            if (tmp != null) {
+                try { tmp.delete(); } catch (Throwable ignored) { }
+            }
+        }
+    }
+
+    private static Verification refuse(Verification v, boolean isZnode,
+                                       String code, String reason) {
+        v.ok = false;
+        v.isZnode = isZnode;
+        v.code = code;
+        v.reason = reason;
+        Diagnostics.log("update-verify refuse code=" + code);
+        return v;
+    }
+
+    /** SHA-256 hex of each APK-contents signer certificate. */
+    static Set<String> signerFingerprints(PackageInfo info) {
+        Set<String> out = new LinkedHashSet<>();
+        try {
+            if (info == null || info.signingInfo == null) return out;
+            Signature[] sigs =
+                info.signingInfo.getApkContentsSigners();
+            if (sigs == null) return out;
+            for (Signature sig : sigs) {
+                if (sig != null) out.add(sha256Hex(sig.toByteArray()));
+            }
+        } catch (Throwable ignored) { }
+        return out;
+    }
+
+    /** Installed app's signer fingerprint(s), colon-grouped, for
+     *  the Developer section. "" when unreadable. No keystore
+     *  access: read from PackageManager signing info at runtime. */
+    public static String ownSignerFingerprint(Context ctx) {
+        try {
+            PackageInfo info = ctx.getPackageManager().getPackageInfo(
+                ctx.getPackageName(),
+                PackageManager.GET_SIGNING_CERTIFICATES);
+            Set<String> fps = signerFingerprints(info);
+            StringBuilder sb = new StringBuilder();
+            for (String fp : fps) {
+                if (sb.length() > 0) sb.append("\n");
+                sb.append(formatFingerprint(fp));
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** "ab12…" -> "AB:12:…" byte pairs, uppercase. */
+    static String formatFingerprint(String hex) {
+        if (hex == null) return "";
+        String h = hex.trim().toUpperCase(Locale.ROOT)
+            .replaceAll("[^0-9A-F]", "");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < h.length(); i += 2) {
+            if (sb.length() > 0) sb.append(':');
+            sb.append(h, i, Math.min(i + 2, h.length()));
+        }
+        return sb.toString();
+    }
+
+    private static final Pattern LABELED_SHA256 = Pattern.compile(
+        "(?i)(?:sha-?256|checksum|apk\\s+hash)\\b[^0-9a-f]{0,40}"
+            + "([0-9a-f]{64})\\b");
+    private static final Pattern ANY_SHA256 =
+        Pattern.compile("(?i)\\b([0-9a-f]{64})\\b");
+
+    /**
+     * SHA-256 the release notes promise for the APK, or "".
+     * A labelled hash ("SHA-256: …") wins. Unlabelled: only a
+     * single distinct 64-hex value is trusted — notes that also
+     * carry e.g. a signer fingerprint contain two, and guessing
+     * which is the file hash would false-refuse good updates.
+     */
+    public static String expectedSha256(String notes) {
+        if (notes == null || notes.isEmpty()) return "";
+        Matcher labeled = LABELED_SHA256.matcher(notes);
+        if (labeled.find()) {
+            return labeled.group(1).toLowerCase(Locale.ROOT);
+        }
+        Set<String> found = new LinkedHashSet<>();
+        Matcher any = ANY_SHA256.matcher(notes);
+        while (any.find()) {
+            found.add(any.group(1).toLowerCase(Locale.ROOT));
+        }
+        return found.size() == 1 ? found.iterator().next() : "";
+    }
+
+    static String sha256Hex(byte[] data) throws Exception {
+        return toHex(MessageDigest.getInstance("SHA-256").digest(data));
+    }
+
+    private static String sha256Hex(InputStream in) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] buf = new byte[65536];
+        long total = 0;
+        int n;
+        try (InputStream closeMe = in) {
+            while ((n = closeMe.read(buf)) > 0) {
+                total += n;
+                if (total > MAX_APK_BYTES) {
+                    throw new IOException("file larger than 100 MB");
+                }
+                md.update(buf, 0, n);
+            }
+        }
+        return toHex(md.digest());
+    }
+
+    private static String copyAndHash(InputStream in, File out)
+            throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] buf = new byte[65536];
+        long total = 0;
+        int n;
+        try (FileOutputStream fos = new FileOutputStream(out)) {
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > MAX_APK_BYTES) {
+                    throw new IOException("file larger than 100 MB");
+                }
+                md.update(buf, 0, n);
+                fos.write(buf, 0, n);
+            }
+        }
+        return toHex(md.digest());
+    }
+
+    private static String toHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+        }
+        return sb.toString();
     }
 }

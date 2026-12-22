@@ -18,6 +18,7 @@ import android.util.Base64;
 import android.view.Gravity;
 import android.webkit.JavascriptInterface;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -46,6 +47,10 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import java.util.Locale;
+
+import androidx.webkit.WebMessageCompat;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
 
 /**
  * One Muse account slot. Each subclass runs in its own Android process
@@ -79,6 +84,12 @@ public abstract class BaseSlotActivity extends Activity {
     private boolean destroyed = false;
     private boolean googleHintShown = false;
     private volatile long lastTouchAt = 0L;
+    // v37 bridge guard: per-slot-process random token, only ever
+    // injected into muse.ai pages (inside the ZnodeBridge shim
+    // closure, never on window). See installBridge().
+    private final String bridgeToken =
+        java.util.UUID.randomUUID().toString();
+    private boolean bridgeListenerMode = false;
     // v19 blob downloads: entryId -> {blobUrl,name,mime,altUrl}
     private final java.util.Map<String, String[]> blobDownloads =
         new java.util.concurrent.ConcurrentHashMap<>();
@@ -109,7 +120,21 @@ public abstract class BaseSlotActivity extends Activity {
     private String teamMessage = null;
     private String teamBaseline = "";
     private String teamLastSuffix = "";
-    private int teamStablePolls = 0;
+    // v36 clean extraction state
+    private ReplyExtractor.Snapshot teamBaseSnap =
+        new ReplyExtractor.Snapshot();
+    private String teamLastClean = "";
+    private String teamLastReject = "";
+    private int teamMainPolls = 0;
+    // v37 completion/baseline/state wiring (ReplyExtractor).
+    private final ReplyExtractor.CompletionTracker teamCompletion =
+        new ReplyExtractor.CompletionTracker(3);
+    private final ReplyExtractor.QuietBaseline teamQuietBaseline =
+        new ReplyExtractor.QuietBaseline();
+    private int teamQuietPolls = 0;
+    private String teamLastState = "";
+    private int teamStatePolls = 0;
+    private boolean teamRepairTried = false;
     private final java.util.List<WebView> popupWebViews =
         new java.util.ArrayList<>();
     private long teamPhaseStartedAt = 0L;
@@ -691,6 +716,8 @@ public abstract class BaseSlotActivity extends Activity {
     }
 
     private void setupWebView() {
+        try { WebView.setWebContentsDebuggingEnabled(false); }
+        catch (Throwable ignored) { }
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
@@ -716,7 +743,7 @@ public abstract class BaseSlotActivity extends Activity {
             defaultUa = WebSettings.getDefaultUserAgent(this);
         }
 
-        web.addJavascriptInterface(new AvatarBridge(), "ZnodeBridge");
+        installBridge();
         // v17: remember real touches so the download bridge only acts
         // on user-initiated file taps, not arbitrary page scripts.
         web.setOnTouchListener((v, ev) -> {
@@ -731,11 +758,26 @@ public abstract class BaseSlotActivity extends Activity {
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(
                     WebView v, WebResourceRequest req) {
-                String url = req.getUrl().toString();
-                if (url.startsWith("http://") || url.startsWith("https://")) return false;
-                try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); }
-                catch (Exception ignored) { }
-                return true;
+                // v37 allowlist: muse.ai + Google sign-in stay in
+                // the slot; other web/mail/tel links open in the
+                // system browser/app; intent:/file:/data:/etc are
+                // blocked. Subframes keep web content only.
+                String url = req.getUrl() == null ? ""
+                    : req.getUrl().toString();
+                switch (EngineProfiles.navDecision(url,
+                        req.isForMainFrame())) {
+                    case ALLOW: return false;
+                    case EXTERNAL:
+                        try {
+                            startActivity(new Intent(
+                                Intent.ACTION_VIEW, Uri.parse(url)));
+                        } catch (Throwable ignored) { }
+                        return true;
+                    default:
+                        Diagnostics.log("slot nav-blocked slot"
+                            + slotNumber() + " code=nav-blocked");
+                        return true;
+                }
             }
 
             @Override public void onPageStarted(WebView v, String url,
@@ -753,6 +795,9 @@ public abstract class BaseSlotActivity extends Activity {
                 progress.setVisibility(View.GONE);
                 saveRestorePoint(url);
                 CookieManager.getInstance().flush();
+                // v37: bridge shim first (muse.ai only), then the
+                // download hook that calls through it.
+                if (url != null && isMuseUrl(url)) injectBridgeShim();
                 injectDownloadHook();
                 // v30 login guidance: Google blocks sign-in inside
                 // embedded WebViews ("disallowed_useragent"), which
@@ -829,12 +874,54 @@ public abstract class BaseSlotActivity extends Activity {
             @Override public boolean onCreateWindow(WebView v, boolean isDialog,
                     boolean isUserGesture, android.os.Message resultMsg) {
                 // Auth/popup windows: load them in this same slot instead of dropping them.
+                try { WebView.setWebContentsDebuggingEnabled(false); }
+                catch (Throwable ignored) { }
                 WebView popup = new WebView(BaseSlotActivity.this);
                 popupWebViews.add(popup);
+                // No bridge on popups, ever (v37): they only route
+                // muse/auth URLs into the slot, external links to
+                // the system browser, dangerous schemes nowhere.
                 popup.setWebViewClient(new WebViewClient() {
                     @Override public boolean shouldOverrideUrlLoading(
                             WebView pv, WebResourceRequest req) {
-                        if (web != null) web.loadUrl(req.getUrl().toString());
+                        String url = req.getUrl() == null ? ""
+                            : req.getUrl().toString();
+                        switch (EngineProfiles.navDecision(url,
+                                req.isForMainFrame())) {
+                            case ALLOW:
+                                if (web != null
+                                        && req.isForMainFrame())
+                                    web.loadUrl(url);
+                                return true;
+                            case EXTERNAL:
+                                try {
+                                    startActivity(new Intent(
+                                        Intent.ACTION_VIEW,
+                                        Uri.parse(url)));
+                                } catch (Throwable ignored) { }
+                                return true;
+                            default:
+                                Diagnostics.log("slot popup "
+                                    + "nav-blocked slot"
+                                    + slotNumber()
+                                    + " code=nav-blocked");
+                                return true;
+                        }
+                    }
+                    @Override public boolean onRenderProcessGone(
+                            WebView pv, RenderProcessGoneDetail d) {
+                        // v37: true + safe destroy + plain status;
+                        // main slot renderer callback recovers the
+                        // visible page separately.
+                        Diagnostics.log("slot popup renderer-gone "
+                            + "slot" + slotNumber()
+                            + " code=render-process-gone");
+                        popupWebViews.remove(pv);
+                        try { pv.stopLoading(); pv.destroy(); }
+                        catch (Throwable ignored) { }
+                        TopToast.show(BaseSlotActivity.this,
+                            "A popup page crashed and was closed. "
+                            + "Your slot login is safe.", true);
                         return true;
                     }
                 });
@@ -1103,6 +1190,10 @@ public abstract class BaseSlotActivity extends Activity {
      *  same-origin iframes). Idempotent; safe to inject repeatedly. */
     private void injectDownloadHook() {
         if (web == null || destroyed) return;
+        // v37: only muse.ai pages get the hook (and bridge shim);
+        // external/auth pages must not capture blobs or call in.
+        if (!isMuseUrl(web.getUrl())) return;
+        injectBridgeShim();
         String js = "(function(){"
             + "if(window.__znodeDlHook){try{window.__znodeDlHook.frames();}catch(e){}return;}"
             + "var store=new Map();"
@@ -1548,8 +1639,150 @@ public abstract class BaseSlotActivity extends Activity {
     private JSONObject lastAnimRect;
     private boolean animSessionDone = false;
 
+    /** v37 bridge guard (audit: onAnimChunk, onIdentity/onAvatar,
+     *  requestDownload[2], onDownloadLayer/Log/LayersFailed/Chunk/
+     *  Done/Fail — avatar + download blob flows only, all call
+     *  sites in this file, all fire-and-forget).
+     *
+     *  Preferred: WebViewCompat.addWebMessageListener named
+     *  "ZnodeBridgeNative", allowed origin https://muse.ai ONLY
+     *  — the WebView itself refuses other origins (incl. subframes
+     *  and any external page navigated into the slot), and we
+     *  re-check sourceOrigin in code. Fallback (feature missing):
+     *  addJavascriptInterface with a single postMessage(String)
+     *  method that requires the per-process bridgeToken.
+     *
+     *  Either way page JS only ever sees window.ZnodeBridge, a shim
+     *  injected by evaluateJavascript ONLY on muse.ai pages; the
+     *  token lives in its closure, never on window, so an external
+     *  page cannot learn it and cannot call the bridge. Existing
+     *  ZnodeBridge.method(...) call sites are unchanged: the shim
+     *  serialises {t,m,a} JSON to ZnodeBridgeNative.postMessage.
+     *  Residual: script already running on muse.ai can call the
+     *  shim methods (same trust as before); touch-arming (3s) and
+     *  one-shot identity arming still gate the sensitive ones. */
+    private void installBridge() {
+        AvatarBridge bridge = new AvatarBridge();
+        try {
+            if (WebViewFeature.isFeatureSupported(
+                    WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                WebViewCompat.addWebMessageListener(web,
+                    "ZnodeBridgeNative",
+                    java.util.Collections.singleton(
+                        "https://muse.ai"),
+                    (view, message, sourceOrigin, isMainFrame,
+                            replyProxy) -> {
+                        String origin = sourceOrigin == null ? ""
+                            : sourceOrigin.toString();
+                        if (!"https://muse.ai".equals(origin)) {
+                            Diagnostics.log("bridge rejected slot"
+                                + slotNumber()
+                                + " code=bridge-origin");
+                            return;
+                        }
+                        bridge.dispatch(message.getData());
+                    });
+                bridgeListenerMode = true;
+                Diagnostics.log("bridge mode=web-message-listener slot"
+                    + slotNumber());
+                return;
+            }
+        } catch (Throwable t) {
+            Diagnostics.log("bridge listener failed slot"
+                + slotNumber() + " code=bridge-listener-failed");
+        }
+        // Token-guarded fallback: single entry point, token checked
+        // inside dispatch before any method runs.
+        web.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void postMessage(String json) {
+                bridge.dispatch(json);
+            }
+        }, "ZnodeBridgeNative");
+        bridgeListenerMode = false;
+        Diagnostics.log("bridge mode=token-fallback slot"
+            + slotNumber());
+    }
+
+    /** Inject window.ZnodeBridge shim. Call ONLY on muse.ai pages;
+     *  re-checks host in JS too, so a raced navigation cannot plant
+     *  the token on another origin. Idempotent per page. */
+    private void injectBridgeShim() {
+        if (web == null || destroyed) return;
+        if (!isMuseUrl(web.getUrl())) return;
+        String js = "(function(){"
+            + "if(location.protocol!=='https:'"
+            + "||location.hostname!=='muse.ai')return;"
+            + "if(window.ZnodeBridge&&window.ZnodeBridge.__znode)return;"
+            + "var T=" + JSONObject.quote(bridgeToken) + ";"
+            + "function send(m,args){try{"
+            + "window.ZnodeBridgeNative.postMessage("
+            + "JSON.stringify({t:T,m:m,a:args}));}catch(e){}}"
+            + "var B={__znode:1};"
+            + "['onAnimChunk','onIdentity','onAvatar','requestDownload',"
+            + "'requestDownload2','onDownloadLayer','onDownloadLog',"
+            + "'onDownloadLayersFailed','onDownloadChunk',"
+            + "'onDownloadDone','onDownloadFail'].forEach(function(m){"
+            + "B[m]=function(){send(m,[].slice.call(arguments));};});"
+            + "window.ZnodeBridge=B;"
+            + "})();";
+        try { web.evaluateJavascript(js, null); }
+        catch (Throwable ignored) { }
+    }
+
     public class AvatarBridge {
-        @JavascriptInterface
+        /** Single guarded entry: token must match (both modes;
+         *  listener mode additionally origin-checked by WebView
+         *  and above), method must be allowlisted. */
+        void dispatch(String json) {
+            try {
+                if (json == null || json.length() > 4_000_000) return;
+                JSONObject o = new JSONObject(json);
+                if (!bridgeToken.equals(o.optString("t", ""))) {
+                    Diagnostics.log("bridge rejected slot"
+                        + slotNumber() + " code=bridge-token");
+                    return;
+                }
+                String m = o.optString("m", "");
+                JSONArray a = o.optJSONArray("a");
+                if (a == null) a = new JSONArray();
+                switch (m) {
+                    case "onAnimChunk": onAnimChunk(a.optString(0)); break;
+                    case "onIdentity": onIdentity(a.optString(0)); break;
+                    case "onAvatar": onAvatar(a.optString(0)); break;
+                    case "requestDownload":
+                        requestDownload(a.optString(0),
+                            a.optString(1), a.optString(2)); break;
+                    case "requestDownload2":
+                        requestDownload2(a.optString(0),
+                            a.optString(1), a.optString(2),
+                            a.optString(3)); break;
+                    case "onDownloadLayer":
+                        onDownloadLayer(a.optString(0),
+                            a.optString(1), a.optString(2)); break;
+                    case "onDownloadLog":
+                        onDownloadLog(a.optString(0)); break;
+                    case "onDownloadLayersFailed":
+                        onDownloadLayersFailed(a.optString(0)); break;
+                    case "onDownloadChunk":
+                        onDownloadChunk(a.optString(0), a.optInt(1),
+                            a.optLong(2), a.optString(3),
+                            a.optString(4)); break;
+                    case "onDownloadDone":
+                        onDownloadDone(a.optString(0)); break;
+                    case "onDownloadFail":
+                        onDownloadFail(a.optString(0),
+                            a.optString(1)); break;
+                    default:
+                        Diagnostics.log("bridge rejected slot"
+                            + slotNumber() + " code=bridge-method");
+                }
+            } catch (Throwable t) {
+                Diagnostics.log("bridge dispatch failed slot"
+                    + slotNumber() + " code=bridge-dispatch");
+            }
+        }
+
         public void onAnimChunk(String json) {
             // Inline (not a new thread) so chunk order is preserved.
             try { handleAnimChunk(json); }
@@ -1559,7 +1792,6 @@ public abstract class BaseSlotActivity extends Activity {
             }
         }
 
-        @JavascriptInterface
         public void onIdentity(String json) {
             if (System.currentTimeMillis() > avatarGrabArmedUntil) return;
             avatarGrabArmedUntil = 0L; // one-shot per arming
@@ -1568,7 +1800,6 @@ public abstract class BaseSlotActivity extends Activity {
 
         // v17 download bridge. requestDownload only honours taps
         // within 3s of a real touch on the WebView.
-        @JavascriptInterface
         public void requestDownload(String url, String name, String mime) {
             if (System.currentTimeMillis() - lastTouchAt > 3000) {
                 Diagnostics.log("download request ignored (no recent touch) slot"
@@ -1580,7 +1811,6 @@ public abstract class BaseSlotActivity extends Activity {
                 null, mime, -1, name));
         }
 
-        @JavascriptInterface
         public void requestDownload2(String url, String name,
                                      String mime, String alt) {
             if (System.currentTimeMillis() - lastTouchAt > 3000) {
@@ -1593,30 +1823,25 @@ public abstract class BaseSlotActivity extends Activity {
                 null, mime, -1, name, alt));
         }
 
-        @JavascriptInterface
         public void onDownloadLayer(String id, String layer, String info) {
             Diagnostics.log("download layer slot" + slotNumber()
                 + " " + layer + " " + info);
         }
 
-        @JavascriptInterface
         public void onDownloadLog(String msg) {
             Diagnostics.log("download hook slot" + slotNumber() + " " + msg);
         }
 
-        @JavascriptInterface
         public void onDownloadLayersFailed(String id) {
             handler.post(() -> onBlobLayersFailed(id));
         }
 
-        @JavascriptInterface
         public void onDownloadChunk(String id, int seq, long total,
                                     String mime, String b64) {
             Downloads.blobChunk(BaseSlotActivity.this, id, seq, total,
                 mime, b64 == null ? "" : b64);
         }
 
-        @JavascriptInterface
         public void onDownloadDone(String id) {
             Downloads.blobDone(BaseSlotActivity.this, id);
             handler.post(() -> {
@@ -1624,7 +1849,6 @@ public abstract class BaseSlotActivity extends Activity {
             });
         }
 
-        @JavascriptInterface
         public void onDownloadFail(String id, String reason) {
             Downloads.blobFail(BaseSlotActivity.this, id,
                 reason == null ? "page fetch failed" : reason);
@@ -1634,7 +1858,6 @@ public abstract class BaseSlotActivity extends Activity {
         }
 
         // Back-compat name; new JS uses onIdentity.
-        @JavascriptInterface
         public void onAvatar(String dataUrl) {
             try {
                 JSONObject o = new JSONObject();
@@ -2495,6 +2718,7 @@ public abstract class BaseSlotActivity extends Activity {
         teamTargetName = "";
         teamTargetId = "";
         teamAutoSetup = false;
+        teamRepairTried = false;
         try {
             String metaText = TeamStore.readFile(
                 new File(teamDir(), "reqmeta" + slotNumber() + ".json"));
@@ -2507,10 +2731,28 @@ public abstract class BaseSlotActivity extends Activity {
                 teamJobId = meta.optString("jobId", "");
             }
         } catch (Throwable ignored) { }
+        // v37 validate before load: main/non-thread stored link
+        // is invalid -> clear it and repair via auto-setup fresh
+        // side chat (real thread id saved by setup), never load,
+        // send into, or extract from main.
+        ReplyExtractor.LinkDecision linkDecision =
+            ReplyExtractor.linkDecision(teamTargetUrl,
+                !teamTargetId.isEmpty() && !teamTargetName.isEmpty());
+        if (linkDecision
+                == ReplyExtractor.LinkDecision.REPAIR_AUTO_SETUP) {
+            Diagnostics.log("team slot" + slotNumber()
+                + " code=link-repair-invalid");
+            TeamLinkStore.remove(this, teamTargetId, slotNumber());
+            teamTargetUrl = "";
+            teamAutoSetup = true;
+            teamRepairTried = true;
+        }
         if (!TeamLinkStore.isSessionUrl(teamTargetUrl)) {
             // v25 lazy auto-setup: create the dedicated session with
             // the probe-proven flow, then deliver charter+message.
-            if (teamAutoSetup && !teamTargetId.isEmpty()
+            if ((teamAutoSetup || linkDecision
+                    != ReplyExtractor.LinkDecision.BLOCKED)
+                    && !teamTargetId.isEmpty()
                     && !teamTargetName.isEmpty()) {
                 teamMessage = msg;
                 teamActive = true;
@@ -2518,10 +2760,11 @@ public abstract class BaseSlotActivity extends Activity {
                 teamBaseline = "";
                 teamLastSuffix = "";
                 teamLastText = "";
-                teamStablePolls = 0;
+                resetTeamCompletion();
                 teamPhaseStartedAt = System.currentTimeMillis();
                 suppressRestoreSaveUntil =
                     System.currentTimeMillis() + 240000;
+                teamProgress("setting-up");
                 startTeamAutoSetup();
                 return;
             }
@@ -2538,8 +2781,9 @@ public abstract class BaseSlotActivity extends Activity {
         teamBaseline = "";
         teamLastSuffix = "";
         teamLastText = "";
-        teamStablePolls = 0;
+        resetTeamCompletion();
         teamPhaseStartedAt = System.currentTimeMillis();
+        teamProgress("opening");
         TopToast.show(this, "Team message for " + myName() + "…", false);
         String current = web == null ? "" : web.getUrl();
         if (web != null && !TeamLinkStore.normalize(current)
@@ -2642,6 +2886,15 @@ public abstract class BaseSlotActivity extends Activity {
      *  then normal verified team delivery into the fresh session. */
     private void setupProceedToSend() {
         if (!setupForTeam || destroyed) return;
+        if (!TeamLinkStore.isSessionUrl(probeSavedUrl)) {
+            // Created page is not a /thread/* session (main?):
+            // do not save it as the team link, do not send.
+            Diagnostics.log("team auto-setup slot" + slotNumber()
+                + " code=setup-not-thread");
+            finishTeamSetupFailed(
+                "created page was not a team session");
+            return;
+        }
         setupForTeam = false;
         probeActive = false;
         probeVerified = true;
@@ -2846,6 +3099,13 @@ public abstract class BaseSlotActivity extends Activity {
         } catch (Throwable e) { return false; }
     }
 
+    // v33: report plain phase to team room via progress file.
+    private void teamProgress(String phase) {
+        try { TeamStore.writeFile(new File(teamDir(),
+            "progress" + slotNumber() + ".txt"), phase); }
+        catch (Throwable ignored) { }
+    }
+
     private boolean teamCancelled() {
         return new File(teamDir(), "cancel" + slotNumber()).exists();
     }
@@ -2876,6 +3136,32 @@ public abstract class BaseSlotActivity extends Activity {
         }, delayMs);
     }
 
+    private void resetTeamCompletion() {
+        teamCompletion.reset();
+        teamQuietBaseline.reset();
+        teamQuietPolls = 0;
+        teamLastState = "";
+        teamStatePolls = 0;
+    }
+
+    /** v37 plain fail reason for a classify() state, or null. */
+    private static String teamStateFailReason(
+            ReplyExtractor.PageState state) {
+        switch (state) {
+            case APPROVAL:
+                return "needs approval — tap agent to approve it "
+                    + "there; znode never approves for you";
+            case LOGGED_OUT:
+                return "logged out — tap agent and sign in again; "
+                    + "nothing more was sent";
+            case LIMIT:
+                return "hit a usage/rate limit — tap agent to "
+                    + "check, then try again later";
+            default:
+                return null;
+        }
+    }
+
     private void teamPoll() {
         if (!teamActive || destroyed) return;
         if (teamCancelled()) {
@@ -2888,7 +3174,7 @@ public abstract class BaseSlotActivity extends Activity {
         }
         long now = System.currentTimeMillis();
         if (teamPhase == 1 && now - teamPhaseStartedAt > TEAM_COMPOSER_TIMEOUT_MS) {
-            finishTeam("failed", "", "Sending timed out. Open the slot to check manually.");
+            finishTeam("failed", "", "Sending timed out after " + (TEAM_COMPOSER_TIMEOUT_MS/1000) + "s — the message may not have been sent. Open the slot to check before resending.");
             return;
         }
         if (teamPhase == 0 && now - teamPhaseStartedAt > TEAM_COMPOSER_TIMEOUT_MS) {
@@ -2896,11 +3182,17 @@ public abstract class BaseSlotActivity extends Activity {
             return;
         }
         if (teamPhase == 2 && now - teamSentAt > TEAM_REPLY_TIMEOUT_MS) {
-            String partial = cleanReply(teamLastSuffix);
+            // v36: partial only if extraction validated it clean;
+            // history dumps are never posted, even at timeout.
+            String partial = teamLastClean;
             if (partial.length() > 40) {
-                finishTeam("done", partial, "Reply collected after timeout (may be partial).");
+                finishTeam("done", partial, "Reply collected after " + (TEAM_REPLY_TIMEOUT_MS/60000) + " min timeout (may be partial).");
+            } else if (teamLastReject.startsWith("history-")
+                    || teamLastReject.equals("baseline-mismatch")
+                    || teamLastReject.equals("echo-missing")) {
+                finishTeam("failed", "", "Reply could not be read cleanly — tap the agent to view its team session.");
             } else {
-                finishTeam("failed", "", "Timed out waiting for reply. Open the slot to read it manually.");
+                finishTeam("failed", "", "Timed out waiting for reply after " + (TEAM_REPLY_TIMEOUT_MS/60000) + " min — the reply may still appear in the slot. Open it to read manually.");
             }
             return;
         }
@@ -2913,7 +3205,6 @@ public abstract class BaseSlotActivity extends Activity {
             }
             boolean composer = state.optBoolean("composer", false);
             boolean login = state.optBoolean("login", false);
-            boolean stop = state.optBoolean("stop", false);
             String text = state.optString("text", "");
             teamLastText = text;
             maybeMatureTeamLink(text);
@@ -2937,6 +3228,39 @@ public abstract class BaseSlotActivity extends Activity {
                 }
                 if (!TeamLinkStore.normalize(current)
                         .equals(TeamLinkStore.normalize(teamTargetUrl))) {
+                    // /thread/new matured to concrete id with our
+                    // marker: accept it as the target session.
+                    if (TeamLinkStore.isNewSessionUrl(teamTargetUrl)
+                            && TeamLinkStore
+                                .isConcreteSessionUrl(current)
+                            && hasTeamMarker(text)) {
+                        teamTargetUrl = current;
+                        scheduleTeamPoll(700);
+                        return;
+                    }
+                    // Resolved to main/non-thread past grace =
+                    // dead link: clear + repair via auto-setup
+                    // once, never extract main.
+                    if (!teamRepairTried
+                            && !teamTargetId.isEmpty()
+                            && !teamTargetName.isEmpty()
+                            && ReplyExtractor.landedDecision(
+                                    teamTargetUrl, current,
+                                    System.currentTimeMillis()
+                                        - teamPhaseStartedAt)
+                                == ReplyExtractor.LinkDecision
+                                    .REPAIR_AUTO_SETUP) {
+                        teamRepairTried = true;
+                        Diagnostics.log("team slot" + slotNumber()
+                            + " code=link-repair-main");
+                        TeamLinkStore.remove(this, teamTargetId,
+                            slotNumber());
+                        teamTargetUrl = "";
+                        teamAutoSetup = true;
+                        teamProgress("setting-up");
+                        startTeamAutoSetup();
+                        return;
+                    }
                     if (System.currentTimeMillis() - teamPhaseStartedAt
                             > TEAM_COMPOSER_TIMEOUT_MS) {
                         finishTeam("failed", "", "blocked: session not "
@@ -2957,7 +3281,48 @@ public abstract class BaseSlotActivity extends Activity {
                         + "clear it in the slot, then resend.");
                     return;
                 }
+                if (!ReplyExtractor.isTeamSessionUrl(current)) {
+                    finishTeam("failed", "", "blocked: not in a team "
+                        + "session — nothing was sent into the main chat.");
+                    return;
+                }
+                // v37 DOM-quiet baseline: bounded extra polls
+                // (phase-0 checks re-run each time) until two
+                // snapshots repeat identically; after 4 reads
+                // send anyway with the latest, never block.
+                ReplyExtractor.Snapshot baseSnap =
+                    snapshotOf(state, text);
+                if (teamQuietBaseline.feed(baseSnap) == null
+                        && ++teamQuietPolls < 4) {
+                    scheduleTeamPoll(700);
+                    return;
+                }
+                Diagnostics.log("team baseline slot" + slotNumber()
+                    + " code=" + (teamQuietPolls < 4
+                        ? "baseline-quiet" : "baseline-not-quiet")
+                    + " polls=" + (teamQuietPolls < 4
+                        ? teamQuietPolls + 1 : teamQuietPolls));
+                teamQuietBaseline.reset();
+                teamQuietPolls = 0;
                 teamBaseline = text;
+                teamBaseSnap = baseSnap;
+                teamLastClean = "";
+                teamLastReject = "";
+                teamMainPolls = 0;
+                teamCompletion.reset();
+                teamLastState = "";
+                teamStatePolls = 0;
+                Diagnostics.log("team extract slot" + slotNumber()
+                    + " baselineCount=" + teamBaseSnap.msgCount
+                    + " baselineAssistant="
+                    + teamBaseSnap.assistant.size()
+                    + " baselineAlt="
+                    + teamBaseSnap.altAssistant.size()
+                    + " baselineBlocks=" + teamBaseSnap.blocks.size()
+                    + " cand=" + teamBaseSnap.candCount
+                    + " unknown=" + teamBaseSnap.unknownCount
+                    + " main=" + teamBaseSnap.mainFound);
+                teamProgress("sending");
                 teamPhase = 1;
                 teamPhaseStartedAt = System.currentTimeMillis();
                 scheduleTeamPoll(3000); // watchdog if JS callback is lost
@@ -2965,18 +3330,72 @@ public abstract class BaseSlotActivity extends Activity {
                 return;
             }
             if (teamPhase == 2) {
-                String suffix = diffSuffix(teamBaseline, text);
-                if (!suffix.equals(teamLastSuffix)) {
-                    teamLastSuffix = suffix;
-                    teamStablePolls = 0;
+                // v36: never extract from main chat/history page.
+                String current = web == null ? "" : web.getUrl();
+                if (!ReplyExtractor.isTeamSessionUrl(current)) {
+                    if (++teamMainPolls >= 3) {
+                        Diagnostics.log("team extract slot"
+                            + slotNumber()
+                            + " rejectReason=main-url-poll");
+                        finishTeam("failed", "", "Reply could not be "
+                            + "read cleanly — tap the agent to view "
+                            + "its team session.");
+                        return;
+                    }
+                    scheduleTeamPoll(2000);
+                    return;
+                }
+                teamMainPolls = 0;
+                ReplyExtractor.Snapshot snap = snapshotOf(state, text);
+                ReplyExtractor.Result ex = ReplyExtractor.extract(
+                    teamBaseSnap, snap, teamMessage);
+                if (!ex.rejectReason.isEmpty()
+                        && !ex.rejectReason.equals(teamLastReject)) {
+                    teamLastReject = ex.rejectReason;
+                    Diagnostics.log("team extract slot" + slotNumber()
+                        + " " + ex.diag());
+                    devExtractLog(ex);
+                }
+                String cleaned = ex.clean;
+                // v37 fail-closed states: approval / logged-out /
+                // limit are plain member failures, never a reply
+                // (and never the timeout partial). Two consecutive
+                // polls debounce a transient card; a limit notice
+                // seen mid-stream does not count. HISTORY stays
+                // rejected by extract() -> unreadable timeout.
+                ReplyExtractor.PageState pageState =
+                    ReplyExtractor.classify(snap, ex);
+                String failReason = teamStateFailReason(pageState);
+                if (failReason != null
+                        && !(pageState
+                                == ReplyExtractor.PageState.LIMIT
+                            && snap.streaming == 1)) {
+                    if (pageState.name().equals(teamLastState)) {
+                        teamStatePolls++;
+                    } else {
+                        teamLastState = pageState.name();
+                        teamStatePolls = 1;
+                    }
+                    if (teamStatePolls >= 2) {
+                        Diagnostics.log("team extract slot"
+                            + slotNumber() + " code=page-state-"
+                            + pageState.name().toLowerCase(
+                                Locale.ROOT));
+                        finishTeam("failed", "", failReason);
+                        return;
+                    }
                 } else {
-                    teamStablePolls++;
+                    teamLastState = "";
+                    teamStatePolls = 0;
+                    teamLastClean = cleaned;
                 }
                 long elapsed = System.currentTimeMillis() - teamSentAt;
-                String cleaned = cleanReply(suffix);
-                boolean looksDone = !stop && teamStablePolls >= 3
-                    && elapsed > 9000 && cleaned.length() > 10;
+                boolean looksDone = teamCompletion.feed(snap, ex)
+                    && elapsed > 9000 && cleaned.length() > 2;
                 if (looksDone) {
+                    Diagnostics.log("team extract slot" + slotNumber()
+                        + " done " + ex.diag());
+                    devExtractLog(ex);
                     finishTeam("done", cleaned, "");
                     return;
                 }
@@ -2991,9 +3410,12 @@ public abstract class BaseSlotActivity extends Activity {
             if (!teamActive || destroyed) return;
             String result = unquoteJs(value);
             if ("OK".equals(result)) {
+                teamProgress("waiting");
                 teamPhase = 2;
                 teamSentAt = System.currentTimeMillis();
-                teamStablePolls = 0;
+                teamCompletion.reset();
+                teamLastState = "";
+                teamStatePolls = 0;
                 scheduleTeamPoll(2500);
             } else if ("LOGIN".equals(result)) {
                 finishTeam("failed", "", "Login needed in this slot.");
@@ -3028,6 +3450,8 @@ public abstract class BaseSlotActivity extends Activity {
         catch (Exception ignored) { }
         try { new File(teamDir(), "reqmeta" + slotNumber() + ".json").delete(); }
         catch (Exception ignored) { }
+        try { new File(teamDir(), "progress" + slotNumber() + ".txt").delete(); }
+        catch (Exception ignored) { }
         // Always return to the Team screen — never leave user stuck in slot.
         Intent i = new Intent(this, MainActivity.class);
         i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -3058,53 +3482,80 @@ public abstract class BaseSlotActivity extends Activity {
         }
     }
 
-    /** New page text since baseline (common-prefix diff). */
-    private String diffSuffix(String baseline, String current) {
-        if (current == null) return "";
-        if (baseline == null || baseline.isEmpty()) return current;
-        int max = Math.min(baseline.length(), current.length());
-        int i = 0;
-        while (i < max && baseline.charAt(i) == current.charAt(i)) i++;
-        // Back up to a line boundary so we don't cut mid-word.
-        while (i > 0 && current.charAt(i - 1) != '\n') i--;
-        return current.substring(i).trim();
-    }
-
-    /** Strip our own sent message + obvious UI chrome from extracted text. */
-    private String cleanReply(String suffix) {
-        if (suffix == null) return "";
-        String text = suffix.trim();
-        // Remove the echoed user message (first chunk of what we sent).
-        if (teamMessage != null) {
-            String probe = teamMessage.trim();
-            if (probe.length() > 120) probe = probe.substring(0, 120);
-            int idx = text.indexOf(probe.substring(0, Math.min(60, probe.length())));
-            if (idx >= 0) {
-                int end = text.indexOf('\n', idx + probe.length());
-                // If the full message is echoed, cut through its end line.
-                int full = text.indexOf(teamMessage.trim());
-                if (full >= 0) {
-                    text = (text.substring(0, full)
-                        + text.substring(full + teamMessage.trim().length())).trim();
-                } else if (end > idx) {
-                    text = text.substring(end + 1).trim();
+    /** v36: structured snapshot from POLL_JS state. */
+    private ReplyExtractor.Snapshot snapshotOf(JSONObject state,
+                                              String text) {
+        ReplyExtractor.Snapshot snap = new ReplyExtractor.Snapshot();
+        snap.pageText = text == null ? "" : text;
+        if (state != null) {
+            JSONObject msgs = state.optJSONObject("msgs");
+            if (msgs != null) {
+                snap.msgCount = msgs.optInt("count", 0);
+                addTexts(snap.assistant,
+                    msgs.optJSONArray("assistant"));
+                addTexts(snap.altAssistant, msgs.optJSONArray("alt"));
+                addTexts(snap.blocks, msgs.optJSONArray("blocks"));
+                snap.candCount = msgs.optInt("cand", -1);
+                snap.unknownCount = msgs.optInt("unknown", -1);
+                snap.usersCount = msgs.optInt("users", -1);
+                snap.mainFound = msgs.optInt("main", -1);
+                JSONObject inv = msgs.optJSONObject("inv");
+                if (inv != null) {
+                    snap.invAriaAssistant =
+                        inv.optInt("ariaAssistant", -1);
+                    snap.invAriaUser = inv.optInt("ariaUser", -1);
+                    snap.invAriaMessage =
+                        inv.optInt("ariaMessage", -1);
+                    snap.invRoleLog = inv.optInt("roleLog", -1);
+                    snap.invRoleArticle =
+                        inv.optInt("roleArticle", -1);
+                    snap.invTestIdMessage =
+                        inv.optInt("testIdMessage", -1);
+                    snap.invMessageClass =
+                        inv.optInt("messageClass", -1);
+                    snap.invMainTextLen =
+                        inv.optInt("mainTextLen", -1);
                 }
             }
+            // v37 completion signals (tri-state -1/0/1).
+            snap.streaming = state.optInt("streaming", -1);
+            snap.composerEnabled =
+                state.optInt("composerEnabled", -1);
+            snap.sendEnabled = state.optInt("sendEnabled", -1);
+            snap.approval = boolField(state, "approval");
+            snap.login = boolField(state, "login");
+            snap.composerPresent = state.has("composer")
+                ? (state.optBoolean("composer", false) ? 1 : 0) : -1;
         }
-        String[] lines = text.split("\n");
-        StringBuilder out = new StringBuilder();
-        for (String line : lines) {
-            String t = line.trim();
-            if (t.isEmpty()) continue;
-            if (t.equals("Message") || t.equals("Send") || t.equals("Stop")
-                    || t.equals("…") || t.equals("...")) continue;
-            if (out.length() > 0) out.append("\n");
-            out.append(t);
-            if (out.length() > 4000) break;
+        return snap;
+    }
+
+    private static void addTexts(java.util.List<String> dst,
+                                 JSONArray a) {
+        if (a == null) return;
+        for (int i = 0; i < a.length(); i++) {
+            String t = a.optString(i, "");
+            if (!t.trim().isEmpty()) dst.add(t);
         }
-        String cleaned = out.toString().trim();
-        if (cleaned.length() > 4000) cleaned = cleaned.substring(0, 4000) + "…";
-        return cleaned;
+    }
+
+    /** Dev mode only: raw extract metadata (counts/method/
+     *  reject codes, never content). Normal diag is codes. */
+    private void devExtractLog(ReplyExtractor.Result ex) {
+        try {
+            if (getSharedPreferences("znode_dev", MODE_PRIVATE)
+                    .getBoolean("enabled", false)) {
+                Diagnostics.log("dev extract slot" + slotNumber()
+                    + " " + ex.devDiag());
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private static boolean boolField(JSONObject o, String key) {
+        Object v = o.opt(key);
+        if (v instanceof Boolean) return (Boolean) v;
+        if (v instanceof Number) return ((Number) v).intValue() != 0;
+        return "true".equalsIgnoreCase(String.valueOf(v));
     }
 
     private static final String COMPOSER_JS =
@@ -3115,21 +3566,20 @@ public abstract class BaseSlotActivity extends Activity {
         + "return null;}";
 
     private static final String POLL_JS =
-        "(function(){try{" + COMPOSER_JS
+        "(function(){try{" + COMPOSER_JS + ReplyExtractor.MSGS_JS
+        + ReplyExtractor.COMPLETION_JS
         + "var comp=jmComposer();"
+        + "var c=jmCompletion(comp);"
         + "var main=document.querySelector('main')||document.body;"
         + "var text=main?(main.innerText||''):'';"
-        + "var stop=false;var btns=document.querySelectorAll('button');"
-        + "for(var i=0;i<btns.length;i++){var b=btns[i];"
-        + "var label=((b.getAttribute('aria-label')||'')+' '+(b.title||'')).toLowerCase();"
-        + "var r=b.getBoundingClientRect();"
-        + "if(r.width>0&&/stop|cancel generation/.test(label))stop=true;}"
-        + "var head=text.slice(0,2500).toLowerCase();"
-        + "var login=!comp&&/(log in|sign in|create account|continue with)/.test(head);"
         + "var compLen=-1;if(comp){compLen=comp.isContentEditable"
         + "?String(comp.innerText||'').trim().length"
         + ":String(comp.value||'').trim().length;}"
-        + "return JSON.stringify({composer:!!comp,composerLen:compLen,login:login,stop:stop,"
+        + "return JSON.stringify({composer:!!comp,composerLen:compLen,"
+        + "login:c.login===1,stop:c.streaming===1,approval:c.approval===1,"
+        + "streaming:c.streaming,composerEnabled:c.composerEnabled,"
+        + "sendEnabled:c.sendEnabled,"
+        + "path:location.pathname,msgs:jmMsgs(),"
         + "text:text.slice(-14000)});"
         + "}catch(e){return JSON.stringify({error:String(e)});}})()";
 
@@ -3945,7 +4395,11 @@ public abstract class BaseSlotActivity extends Activity {
     private String probeCollisionNote = "";
     private String probeBaseline = "";
     private String probeLastSuffix = "";
-    private int probeStablePolls = 0;
+    private ReplyExtractor.Snapshot probeBaseSnap =
+        new ReplyExtractor.Snapshot();
+    private String probeLastClean = "";
+    private final ReplyExtractor.CompletionTracker probeCompletion =
+        new ReplyExtractor.CompletionTracker(3);
     private long probeSentAt = 0L;
     private static final String PROBE_MESSAGE =
         "[znode probe] Reply with one line: probe ok";
@@ -5056,7 +5510,10 @@ public abstract class BaseSlotActivity extends Activity {
                 JSONObject state = parseJsJson(value);
                 probeBaseline = state == null ? ""
                     : state.optString("text", "");
-                // Reuse the team extraction: cleanReply strips teamMessage.
+                probeBaseSnap = snapshotOf(state, probeBaseline);
+                probeLastClean = "";
+                probeCompletion.reset();
+                // v36: probe reply via ReplyExtractor (new messages only).
                 teamMessage = PROBE_MESSAGE;
                 String js = SEND_JS.replace("__MSG__",
                     JSONObject.quote(PROBE_MESSAGE));
@@ -5074,7 +5531,7 @@ public abstract class BaseSlotActivity extends Activity {
                         return;
                     }
                     probeSentAt = System.currentTimeMillis();
-                    probeStablePolls = 0;
+                    probeCompletion.reset();
                     probeLastSuffix = "";
                     handler.postDelayed(this::probePollReply, 3000);
                 });
@@ -5093,17 +5550,19 @@ public abstract class BaseSlotActivity extends Activity {
                 else handler.postDelayed(this::probePollReply, 2500);
                 return;
             }
-            boolean stop = state.optBoolean("stop", false);
             String text = state.optString("text", "");
-            String suffix = diffSuffix(probeBaseline, text);
-            if (!suffix.equals(probeLastSuffix)) {
-                probeLastSuffix = suffix;
-                probeStablePolls = 0;
-            } else {
-                probeStablePolls++;
+            ReplyExtractor.Snapshot snap = snapshotOf(state, text);
+            ReplyExtractor.Result ex = ReplyExtractor.extract(
+                probeBaseSnap, snap, PROBE_MESSAGE);
+            String cleaned = ex.clean;
+            // v37: approval/logged-out/limit/history text is
+            // never a probe reply (incl. timeout partial).
+            if (teamStateFailReason(
+                    ReplyExtractor.classify(snap, ex)) == null
+                    && !ex.rejectReason.startsWith("history-")) {
+                probeLastClean = cleaned;
             }
-            String cleaned = cleanReply(suffix);
-            boolean looksDone = !stop && probeStablePolls >= 3
+            boolean looksDone = probeCompletion.feed(snap, ex)
                 && elapsed > 9000 && cleaned.length() > 2;
             if (looksDone) {
                 probeCharterDone(cleaned, false);

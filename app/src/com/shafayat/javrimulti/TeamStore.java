@@ -424,6 +424,8 @@ public class TeamStore {
     public File requestFile(int slot) { return new File(teamDir, "req" + slot + ".txt"); }
     public File resultFile(int slot) { return new File(teamDir, "res" + slot + ".json"); }
     public File cancelFile(int slot) { return new File(teamDir, "cancel" + slot); }
+    // v33: slot-reported team phase (setting-up/opening/sending/waiting)
+    public File progressFile(int slot) { return new File(teamDir, "progress" + slot + ".txt"); }
 
     // v30: 2 MB was reachable by a busy team's timeline (200 entries
     // of long replies); past it load() failed and the store looked
