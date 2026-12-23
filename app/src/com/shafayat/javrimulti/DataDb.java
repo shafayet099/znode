@@ -29,6 +29,27 @@ import java.util.Locale;
 public final class DataDb extends SQLiteOpenHelper {
     private static DataDb instance;
     private boolean ftsOk = false;
+    // v47: skip full mirror rebuild when sources unchanged.
+    private String lastFingerprint = "";
+    private int syncCount = 0;
+    public int syncCount() { return syncCount; }
+    private String fingerprint(Context ctx) {
+        StringBuilder sb = new StringBuilder();
+        File[] files = {
+            new File(new File(ctx.getFilesDir(), "team"), "team.json"),
+            new File(ctx.getFilesDir(), "usage.json"),
+            new File(ctx.getFilesDir(), "downloads.json"),
+        };
+        for (File f : files)
+            sb.append(f.lastModified()).append(':').append(f.length())
+              .append(';');
+        SlotStore slots = new SlotStore(ctx);
+        for (int s = 1; s <= SlotStore.SLOT_COUNT; s++)
+            sb.append(slots.name(s)).append('|')
+              .append(slots.role(s)).append('|')
+              .append(slots.lastOpened(s)).append(';');
+        return sb.toString();
+    }
 
     public static synchronized DataDb get(Context ctx) {
         if (instance == null) {
@@ -117,6 +138,8 @@ public final class DataDb extends SQLiteOpenHelper {
 
     /** Mirror JSON stores into SQLite. Safe to call often; small data. */
     public synchronized boolean syncAll(Context ctx) {
+        String fp = fingerprint(ctx);
+        if (fp.equals(lastFingerprint) && syncCount > 0) return true;
         SQLiteDatabase db = db();
         if (db == null) return false;
         backupJsonOnce(ctx);
@@ -223,6 +246,8 @@ public final class DataDb extends SQLiteOpenHelper {
                 db.insertWithOnConflict("meta", null, meta,
                     SQLiteDatabase.CONFLICT_REPLACE);
                 db.setTransactionSuccessful();
+                lastFingerprint = fp;
+                syncCount++;
             } finally {
                 db.endTransaction();
             }
@@ -263,6 +288,20 @@ public final class DataDb extends SQLiteOpenHelper {
         return sb.toString();
     }
 
+    /** Pure: LIKE pattern with %, _ and \ escaped, so searching
+     *  "%" cannot match everything (v46 audit). */
+    public static String likePattern(String raw) {
+        String q = raw == null ? "" : raw.trim()
+            .toLowerCase(Locale.ROOT);
+        StringBuilder sb = new StringBuilder("%");
+        for (int i = 0; i < q.length(); i++) {
+            char c = q.charAt(i);
+            if (c == '%' || c == '_' || c == '\\') sb.append('\\');
+            sb.append(c);
+        }
+        return sb.append('%').toString();
+    }
+
     /** Global search: agents, teams, messages, tasks, files. */
     public synchronized List<Hit> search(Context ctx, String query, int limit) {
         List<Hit> out = new ArrayList<>();
@@ -281,19 +320,18 @@ public final class DataDb extends SQLiteOpenHelper {
                 }
             }
             if (out.isEmpty()) { // LIKE fallback / FTS miss
-                String like = "%" + q.replace("%", "").replace("_", "")
-                    .toLowerCase(Locale.ROOT) + "%";
+                String like = likePattern(q);
                 String[][] tables = {
                     {"agent", "SELECT slot,name,name FROM agents"
-                        + " WHERE lower(name||' '||role) LIKE ?"},
+                        + " WHERE lower(name||' '||role) LIKE ? ESCAPE '\\'"},
                     {"team", "SELECT id,name,name FROM teams"
-                        + " WHERE lower(name) LIKE ?"},
+                        + " WHERE lower(name) LIKE ? ESCAPE '\\'"},
                     {"message", "SELECT team_id,'Message',text FROM messages"
-                        + " WHERE lower(text) LIKE ? ORDER BY ts DESC"},
+                        + " WHERE lower(text) LIKE ? ESCAPE '\\' ORDER BY ts DESC"},
                     {"task", "SELECT team_id,title,title||' '||details"
-                        + " FROM tasks WHERE lower(title||' '||details) LIKE ?"},
+                        + " FROM tasks WHERE lower(title||' '||details) LIKE ? ESCAPE '\\'"},
                     {"file", "SELECT id,name,name FROM files"
-                        + " WHERE lower(name) LIKE ?"},
+                        + " WHERE lower(name) LIKE ? ESCAPE '\\'"},
                 };
                 for (String[] t : tables) {
                     if (out.size() >= limit) break;

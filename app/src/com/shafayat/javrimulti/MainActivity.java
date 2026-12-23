@@ -51,9 +51,11 @@ import java.util.Locale;
  * Main process only. All v6 identity/avatar/diagnostics behavior preserved.
  */
 public class MainActivity extends Activity implements TeamPage.Host {
-    static final int BG = Theme.BG;
-    static final int CARD = Theme.CARD;
-    static final int MUTED = Theme.MUTED;
+    // NOT final (v46): refreshed in onCreate so a theme change +
+    // recreate in the same process never paints stale colours.
+    static int BG = Theme.BG;
+    static int CARD = Theme.CARD;
+    static int MUTED = Theme.MUTED;
 
     private SlotStore store;
     private TeamStore teamStore;
@@ -94,6 +96,23 @@ public class MainActivity extends Activity implements TeamPage.Host {
     private String folder = "all"; // all | agents | team
     private String searchQuery = "";
     private String currentTab = "slots";
+    // v47 navigation stack (destinations "tab" / "team:<id>") +
+    // explicit return target for agent launches + dirty-version
+    // rebuild control + search debounce state.
+    private NavigationStack navStack = new NavigationStack();
+    private String pendingReturnDest = "";
+    private String homeSignature = "";
+    private String railSignature = "";
+    private boolean homeDirty = true;
+    private long lastNavMs = -1;
+    private final android.os.Handler searchHandler =
+        new android.os.Handler(android.os.Looper.getMainLooper());
+    private Runnable pendingSearch;
+    private long lastSearchRunAt = 0;
+    private long lastSearchTookMs = -1;
+    long lastNavMs() { return lastNavMs; }
+    long lastSearchTookMs() { return lastSearchTookMs; }
+    String navStackEncoded() { return navStack.encode(); }
     private int gallerySlot = 0;
     private TextView diagnosticsView;
     private android.widget.Switch usageToggle;
@@ -119,6 +138,19 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Phase6.applyTheme(this);
+        Theme.applyWindow(this);
+        BG = Theme.BG; CARD = Theme.CARD; MUTED = Theme.MUTED;
+        if (savedInstanceState != null) {
+            String tab = savedInstanceState.getString("tab");
+            if (tab != null) currentTab = tab;
+            String tid = savedInstanceState.getString("teamId");
+            if (tid != null && !tid.isEmpty()) currentTeamId = tid;
+            String f = savedInstanceState.getString("folder");
+            if (f != null) folder = f;
+            navStack = NavigationStack.decode(
+                savedInstanceState.getString("navStack"));
+        }
         store = new SlotStore(this);
         teamStore = new TeamStore(this);
         teamPage = new TeamPage(this, store, teamStore, this);
@@ -138,7 +170,9 @@ public class MainActivity extends Activity implements TeamPage.Host {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.HORIZONTAL);
         root.setGravity(Gravity.TOP | Gravity.START);
-        root.setBackgroundColor(BG);
+        if (SakugaUi.on()) root.setBackground(
+            new SakugaUi.GridDrawable(this));
+        else root.setBackgroundColor(BG);
         rootView = root;
 
         root.addView(buildRail());
@@ -179,14 +213,26 @@ public class MainActivity extends Activity implements TeamPage.Host {
         setContentView(root, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT));
-        handleOpenTab(getIntent());
+        // On recreate (theme/font) keep the restored place; the
+        // stale intent extra must not yank the user elsewhere.
+        if (savedInstanceState == null) handleOpenTab(getIntent());
+        else if (teamPage != null) teamPage.setTeam(currentTeamId);
         showPage(currentTab);
         Phase6.refreshShortcuts(this, store, teamStore);
         new android.os.Handler(android.os.Looper.getMainLooper())
             .postDelayed(() -> {
-                if (!isFinishing() && !isDestroyed())
+                if (!isFinishing() && !isDestroyed()
+                        && !Phase6.lockDue(this))
                     Phase6.maybeOnboard(this, store, this::addAgent);
             }, 600);
+    }
+
+    @Override protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putString("tab", currentTab);
+        outState.putString("teamId", currentTeamId);
+        outState.putString("folder", folder);
+        outState.putString("navStack", navStack.encode());
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -196,28 +242,58 @@ public class MainActivity extends Activity implements TeamPage.Host {
         showPage(currentTab); // v27: actually navigate
     }
 
+    // v57 notification route queued while app lock is due,
+    // replayed after unlock instead of dropped.
+    private int pendingRouteSlot = 0;
+    private String pendingRouteUrl = "";
+    private String pendingRouteTeam = "";
+
     private void handleOpenTab(Intent intent) {
         if (intent == null) return;
         Phase6.clearBadge(this);
         int openSlot = intent.getIntExtra("openSlot", 0);
+        String openUrl = intent.getStringExtra("openUrl");
         if (openSlot >= 1 && openSlot <= SlotStore.SLOT_COUNT) {
             intent.removeExtra("openSlot");
-            final int os = openSlot;
-            new android.os.Handler(android.os.Looper.getMainLooper())
-                .postDelayed(() -> {
-                    if (!isFinishing() && !isDestroyed())
-                        openSlot(os, null);
-                }, 350);
+            intent.removeExtra("openUrl");
+            if (Phase6.lockDue(this)) {
+                pendingRouteSlot = openSlot;
+                pendingRouteUrl = openUrl == null ? "" : openUrl;
+                String t = intent.getStringExtra("openTeamId");
+                pendingRouteTeam = t == null ? "" : t;
+                Diagnostics.log("muse-web route queued code=lock");
+            } else {
+                final int os = openSlot;
+                final String ou = openUrl;
+                final String ot = intent.getStringExtra("openTeamId");
+                new android.os.Handler(
+                        android.os.Looper.getMainLooper())
+                    .postDelayed(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (ou != null
+                                && TeamLinkStore.isSessionUrl(ou)) {
+                            if (ot != null && !ot.isEmpty()
+                                    && teamStore.teamExists(ot)) {
+                                currentTeamId = ot;
+                                currentTab = "team";
+                                teamPage.setTeam(ot);
+                            }
+                            openLinkedSession(os, ou);
+                        } else openSlot(os, null);
+                    }, 350);
+            }
         }
         String openTeamId = intent.getStringExtra("openTeamId");
-        if (openTeamId != null && !openTeamId.isEmpty()) {
+        if (openTeamId != null && !openTeamId.isEmpty()
+                && teamStore != null && teamStore.teamExists(openTeamId)) {
             intent.removeExtra("openTeamId");
             currentTeamId = openTeamId;
             currentTab = "team";
             if (teamPage != null) teamPage.setTeam(currentTeamId);
         }
         int profileSlot = intent.getIntExtra("openProfile", 0);
-        if (profileSlot >= 1 && profileSlot <= SlotStore.SLOT_COUNT) {
+        if (profileSlot >= 1 && profileSlot <= SlotStore.SLOT_COUNT
+                && !Phase6.lockDue(this)) {
             intent.removeExtra("openProfile");
             final int ps = profileSlot;
             new android.os.Handler(android.os.Looper.getMainLooper())
@@ -254,17 +330,27 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     private View buildFab() {
         FrameLayout fab = new FrameLayout(this);
-        ImageView fabIcon = Icons.view(this, R.drawable.ic_plus, Theme.ON_ACCENT, 26);
+        ImageView fabIcon = Icons.view(this, R.drawable.ic_plus,
+            SakugaUi.on() ? Theme.SAKUGA_INK : Theme.ON_SOFT, 26);
         FrameLayout.LayoutParams filp = new FrameLayout.LayoutParams(dp(26), dp(26));
         filp.gravity = Gravity.CENTER;
         fabIcon.setLayoutParams(filp);
         fab.addView(fabIcon);
         fab.setContentDescription("Add agent or make team");
-        GradientDrawable fabBg = new GradientDrawable();
-        fabBg.setShape(GradientDrawable.OVAL);
-        fabBg.setColor(Theme.ACCENT_SOFT);
-        fab.setBackground(ripple(fabBg));
-        fab.setElevation(dp(6));
+        if (SakugaUi.on()) {
+            // Coral FAB, ink border, hard shadow, -3deg tilt.
+            fab.setBackground(SakugaUi.buttonPanel(this,
+                Theme.SAKUGA_CORAL));
+            fab.setRotation(-3f);
+            fab.setElevation(0);
+            SakugaUi.attachPrimary(fab, "\u30dd\u30f3!");
+        } else {
+            GradientDrawable fabBg = new GradientDrawable();
+            fabBg.setShape(GradientDrawable.OVAL);
+            fabBg.setColor(Theme.ACCENT_SOFT);
+            fab.setBackground(ripple(fabBg));
+            fab.setElevation(dp(6));
+        }
         fab.setOnClickListener(v -> showNewSheet());
         return fab;
     }
@@ -311,25 +397,36 @@ public class MainActivity extends Activity implements TeamPage.Host {
         LinearLayout rail = new LinearLayout(this);
         rail.setOrientation(LinearLayout.VERTICAL);
         rail.setGravity(Gravity.CENTER_HORIZONTAL);
-        rail.setBackgroundColor(Theme.SURFACE);
+        if (SakugaUi.on()) rail.setBackground(
+            new SakugaUi.RailDrawable(this));
+        else rail.setBackgroundColor(Theme.SURFACE);
         rail.setPadding(0, dp(14), 0, dp(12));
+        // v58: 72dp rail (was 64). The content-sized % badge
+        // below each 48dp avatar needs up to 64dp; at 64dp rail
+        // it touched/clipped at both edges.
         rail.setLayoutParams(new LinearLayout.LayoutParams(
-            dp(64), LinearLayout.LayoutParams.MATCH_PARENT));
+            dp(V58.RAIL_W_DP), LinearLayout.LayoutParams.MATCH_PARENT));
 
         // znode home mark: EXACT tile asset from the supplied logo
         // (v11 — v10 hand-drew "Z●" text and the dot sat in the wrong place).
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.znode_logo);
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        GradientDrawable logoBg = new GradientDrawable();
-        logoBg.setCornerRadius(dp(14));
-        logoBg.setColor(Theme.CARD_TOP);
-        logoBg.setStroke(dp(1), Theme.BORDER);
-        logo.setBackground(ripple(logoBg));
-        logo.setPadding(dp(3), dp(3), dp(3), dp(3));
+        if (SakugaUi.on()) {
+            // Black Z tile unchanged on the soda rail.
+            logo.setBackground(null);
+            logo.setPadding(0, 0, 0, 0);
+        } else {
+            GradientDrawable logoBg = new GradientDrawable();
+            logoBg.setCornerRadius(dp(14));
+            logoBg.setColor(Theme.CARD_TOP);
+            logoBg.setStroke(dp(1), Theme.BORDER);
+            logo.setBackground(ripple(logoBg));
+            logo.setPadding(dp(3), dp(3), dp(3), dp(3));
+        }
         logo.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
         logo.setContentDescription("znode home");
-        logo.setOnClickListener(v -> showPage("slots"));
+        logo.setOnClickListener(v -> showRoot("slots"));
         rail.addView(logo);
 
         rail.addView(railDivider());
@@ -350,18 +447,20 @@ public class MainActivity extends Activity implements TeamPage.Host {
         rail.addView(railDivider());
 
         railDownloads = railButton(R.drawable.ic_download_bold, "Downloads");
-        railDownloads.setOnClickListener(v -> showPage("downloads"));
+        railDownloads.setOnClickListener(v -> showRoot("downloads"));
         rail.addView(railDownloads);
         railAbout = railButton(R.drawable.ic_settings, "About and settings");
-        railAbout.setOnClickListener(v -> showPage("about"));
+        railAbout.setOnClickListener(v -> showRoot("about"));
         rail.addView(railAbout);
         return rail;
     }
 
     private View railDivider() {
         View d = new View(this);
-        d.setBackgroundColor(Theme.BORDER);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(30), dp(1));
+        d.setBackgroundColor(SakugaUi.on()
+            ? Theme.SAKUGA_INK : Theme.BORDER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            dp(30), dp(SakugaUi.on() ? 2 : 1));
         lp.setMargins(0, dp(12), 0, dp(12));
         d.setLayoutParams(lp);
         return d;
@@ -369,7 +468,8 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     private FrameLayout railButton(int iconRes, String desc) {
         FrameLayout t = new FrameLayout(this);
-        ImageView iv = Icons.view(this, iconRes, MUTED, 22);
+        ImageView iv = Icons.view(this, iconRes,
+            SakugaUi.on() ? Theme.SAKUGA_INK : MUTED, 22);
         iv.setTag("icon");
         FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(22), dp(22));
         ilp.gravity = Gravity.CENTER;
@@ -384,8 +484,19 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     private void styleRailButton(FrameLayout t, boolean active) {
         View iv = t.findViewWithTag("icon");
+        if (SakugaUi.on()) {
+            // White square + ink border + shadow; active = ocean.
+            if (iv instanceof ImageView) Icons.tint((ImageView) iv,
+                active ? 0xFFFFFFFF : Theme.SAKUGA_INK);
+            t.setBackground(SakugaUi.squareButton(this));
+            ((SakugaUi.PanelDrawable) t.getBackground()).setFill(
+                active ? Theme.SAKUGA_OCEAN_TEXT_BG
+                    : Theme.SAKUGA_CARD);
+            SakugaUi.attachPressOnly(t);
+            return;
+        }
         if (iv instanceof ImageView) Icons.tint((ImageView) iv,
-            active ? Theme.TEXT : MUTED);
+            active ? Theme.ON_SOFT : MUTED);
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
         bg.setColor(active ? Theme.ACCENT_SOFT : Theme.CARD);
@@ -406,6 +517,17 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     private void buildRailAgents() {
         if (railAgents == null) return;
+        String sig = homeSig();
+        if (!V47.shouldRebuild(railSignature, sig, false)
+                && railAgents.getChildCount() > 0) {
+            if (railAbout != null)
+                styleRailButton(railAbout, "about".equals(currentTab));
+            if (railDownloads != null)
+                styleRailButton(railDownloads,
+                    "downloads".equals(currentTab));
+            return;
+        }
+        railSignature = sig;
         railAgents.removeAllViews();
         int active = activeSlot();
         int connected = 0;
@@ -413,56 +535,110 @@ public class MainActivity extends Activity implements TeamPage.Host {
         // (2 agents + add = 3 circles; a third agent makes 4), plus
         // an add-slot + button while a free slot remains (max 6 total).
         // No numbered empty-slot circles.
+        float fs = getResources().getConfiguration().fontScale;
+        boolean showUsage = UsageStore.showRings(this);
+        int cellH = dp(V58.railCellHeightDp(fs, showUsage));
         for (int slot = 1; slot <= SlotStore.SLOT_COUNT; slot++) {
             if (!store.isNamedAgent(slot)) continue;
             connected++;
             final int s = slot;
+            // v58 cell: [pill | avatar over badge]. The badge is
+            // a sibling BELOW the avatar in its own row, never a
+            // child of the 48dp avatar (that capped its width and
+            // wrapped "49%" over the face) and never straddling
+            // the avatar edge (that clipped the Dark % pill).
             FrameLayout cell = new FrameLayout(this);
-            cell.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(62)));
+            cell.setLayoutParams(new LinearLayout.LayoutParams(
+                dp(V58.RAIL_W_DP), cellH));
+            cell.setClickable(true);
+            cell.setFocusable(true);
+            cell.setContentDescription(store.name(s));
+            cell.setOnClickListener(v -> openSlot(s, null));
+            cell.setOnLongClickListener(v -> {
+                showProfileEditor(s); return true; });
             View pill = new View(this);
             GradientDrawable pillBg = new GradientDrawable();
             pillBg.setCornerRadius(dp(3));
-            pillBg.setColor(Theme.TEXT);
+            pillBg.setColor(SakugaUi.on()
+                ? Theme.SAKUGA_CORAL : Theme.TEXT);
             pill.setBackground(pillBg);
             FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
-                dp(4), dp(s == active ? 34 : 10));
-            plp.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
+                dp(V58.PILL_W_DP), dp(s == active ? 34 : 10));
+            plp.gravity = Gravity.START;
+            plp.topMargin = dp(V58.CELL_TOP_DP
+                + (V58.AVATAR_DP - (s == active ? 34 : 10)) / 2);
             pill.setLayoutParams(plp);
             cell.addView(pill);
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setGravity(Gravity.CENTER_HORIZONTAL);
+            col.setPadding(0, dp(V58.CELL_TOP_DP), 0,
+                dp(V58.CELL_BOTTOM_DP));
+            col.setLayoutParams(new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
             AvatarView avatar = new AvatarView(this);
+            avatar.setAnimatedEnabled(true); // rail = primary
             avatar.setAgent(store.avatarBitmap(s), store.name(s), s,
                 store.color(s), isRecent(s));
-            // v18: weekly usage ring + % pill (Settings toggle, default on).
-            avatar.setUsage(UsageStore.get(this, s).percent,
-                UsageStore.showRings(this));
-            FrameLayout.LayoutParams alp = new FrameLayout.LayoutParams(dp(46), dp(46));
-            alp.gravity = Gravity.CENTER;
-            avatar.setLayoutParams(alp);
+            // v18 usage ring (Dark/Nord); Sakuga badge only.
+            UsageStore.Entry usage = UsageStore.get(this, s);
+            avatar.setUsage(usage.percent, showUsage);
+            avatar.setLayoutParams(new LinearLayout.LayoutParams(
+                dp(V58.AVATAR_DP), dp(V58.AVATAR_DP)));
             avatar.setClickable(true);
-            avatar.setBackground(ripple(ovalMask()));
+            if (!SakugaUi.on()) avatar.setBackground(ripple(ovalMask()));
+            else SakugaUi.attachPressOnly(avatar);
             avatar.setOnClickListener(v -> openSlot(s, null));
-            avatar.setOnLongClickListener(v -> { showProfileEditor(s); return true; });
-            cell.addView(avatar);
+            avatar.setOnLongClickListener(v -> {
+                showProfileEditor(s); return true; });
+            col.addView(avatar);
+            if (showUsage) {
+                boolean stale = V47.usageStale(usage.percent,
+                    usage.updated, System.currentTimeMillis());
+                TextView badge = AvatarView.usageBadge(this,
+                    usage.percent, stale);
+                LinearLayout.LayoutParams blp =
+                    new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+                blp.gravity = Gravity.CENTER_HORIZONTAL;
+                blp.setMargins(dp(4), dp(V58.CELL_GAP_DP), dp(4), 0);
+                badge.setLayoutParams(blp);
+                col.addView(badge);
+            }
+            cell.addView(col);
             railAgents.addView(cell);
         }
         if (connected < SlotStore.SLOT_COUNT) {
             FrameLayout cell = new FrameLayout(this);
-            cell.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(58)));
+            cell.setLayoutParams(new LinearLayout.LayoutParams(
+                dp(V58.RAIL_W_DP), cellH));
+            cell.setClickable(true);
+            cell.setContentDescription("Add agent slot");
+            cell.setOnClickListener(v -> addAgent());
             FrameLayout add = new FrameLayout(this);
             ImageView addIcon = Icons.view(this, R.drawable.ic_plus,
-                Theme.ACCENT_LIGHT, 22);
+                SakugaUi.on() ? Theme.SAKUGA_INK
+                    : Theme.ACCENT_LIGHT, 22);
             FrameLayout.LayoutParams ailp = new FrameLayout.LayoutParams(dp(22), dp(22));
             ailp.gravity = Gravity.CENTER;
             addIcon.setLayoutParams(ailp);
             add.addView(addIcon);
             add.setContentDescription("Add agent slot");
-            GradientDrawable abg = new GradientDrawable();
-            abg.setShape(GradientDrawable.OVAL);
-            abg.setColor(Theme.CARD);
-            abg.setStroke(dp(1), Theme.BORDER);
-            add.setBackground(ripple(abg));
-            FrameLayout.LayoutParams alp = new FrameLayout.LayoutParams(dp(46), dp(46));
-            alp.gravity = Gravity.CENTER;
+            if (SakugaUi.on()) {
+                add.setBackground(SakugaUi.squareButton(this));
+                SakugaUi.attachPressOnly(add);
+            } else {
+                GradientDrawable abg = new GradientDrawable();
+                abg.setShape(GradientDrawable.OVAL);
+                abg.setColor(Theme.CARD);
+                abg.setStroke(dp(1), Theme.BORDER);
+                add.setBackground(ripple(abg));
+            }
+            FrameLayout.LayoutParams alp = new FrameLayout.LayoutParams(dp(48), dp(48));
+            alp.gravity = Gravity.CENTER_HORIZONTAL | Gravity.TOP;
+            alp.topMargin = dp(V58.CELL_TOP_DP);
             add.setLayoutParams(alp);
             add.setOnClickListener(v -> addAgent());
             cell.addView(add);
@@ -514,7 +690,9 @@ public class MainActivity extends Activity implements TeamPage.Host {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.TOP | Gravity.START);
-        col.setBackgroundColor(BG);
+        if (SakugaUi.on()) col.setBackground(
+            new SakugaUi.GridDrawable(this));
+        else col.setBackgroundColor(BG);
         col.setLayoutParams(new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT));
@@ -525,18 +703,26 @@ public class MainActivity extends Activity implements TeamPage.Host {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(16), dp(16), dp(8), dp(6));
+        header.setPadding(dp(16), dp(10), dp(8), dp(6));
         // v16: explicit fixed header height (belt-and-braces). The
         // full-height bug was the plain-View spacer below: a bare
         // View with WRAP_CONTENT height measures to the full
         // AT_MOST spec size (View.getDefaultSize), i.e. 2293px.
+        // v58: WRAP + min height (was fixed 64dp: the 48dp
+        // search button + 22dp padding needed 70dp and cropped,
+        // worse at 130% font). Spacer below stays 1dp (v16).
+        header.setMinimumHeight(dp(64));
         header.setLayoutParams(new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(64)));
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT));
         TextView title = new TextView(this);
-        title.setText("znode");
+        title.setText(SakugaUi.on() ? "ZNODE" : "znode");
         title.setTextColor(Theme.TEXT);
-        title.setTextSize(22);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(SakugaUi.on() ? 26 : 22);
+        title.setTypeface(SakugaUi.on()
+            ? SakugaUi.heavyCondensed() : Typeface.DEFAULT_BOLD);
+        if (SakugaUi.on()) title.setLetterSpacing(0.02f);
+        title.setSingleLine(true);
         title.setContentDescription("znode");
         title.setLayoutParams(new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -545,7 +731,8 @@ public class MainActivity extends Activity implements TeamPage.Host {
         View titleDot = new View(this);
         GradientDrawable dotBg = new GradientDrawable();
         dotBg.setShape(GradientDrawable.OVAL);
-        dotBg.setColor(Theme.ACCENT);
+        dotBg.setColor(SakugaUi.on()
+            ? Theme.SAKUGA_CORAL : Theme.ACCENT);
         titleDot.setBackground(dotBg);
         LinearLayout.LayoutParams dotLp =
             new LinearLayout.LayoutParams(dp(9), dp(9));
@@ -560,8 +747,21 @@ public class MainActivity extends Activity implements TeamPage.Host {
         int dot = installed.indexOf('.');
         verLabel.setText("v" + (dot > 0
             ? installed.substring(0, dot) : installed));
-        verLabel.setTextColor(MUTED);
-        verLabel.setTextSize(11);
+        if (SakugaUi.on()) {
+            // Mono version chip, ink border, white fill.
+            verLabel.setTextColor(Theme.SAKUGA_INK);
+            verLabel.setTextSize(12);
+            verLabel.setTypeface(SakugaUi.monoBold());
+            SakugaUi.PanelDrawable chipBg =
+                SakugaUi.chipPanel(this, Theme.SAKUGA_CARD);
+            chipBg.setShadowDp(0f);
+            verLabel.setBackground(chipBg);
+            verLabel.setPadding(dp(7), dp(2), dp(7), dp(2));
+        } else {
+            verLabel.setTextColor(MUTED);
+            verLabel.setTextSize(12);
+        }
+        verLabel.setSingleLine(true);
         LinearLayout.LayoutParams verLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -577,12 +777,17 @@ public class MainActivity extends Activity implements TeamPage.Host {
             dp(1), 1f));
         header.addView(headerSpacer);
         FrameLayout searchBtn = new FrameLayout(this);
-        ImageView searchIcon = Icons.view(this, R.drawable.ic_search, MUTED, 22);
+        ImageView searchIcon = Icons.view(this, R.drawable.ic_search,
+            SakugaUi.on() ? Theme.SAKUGA_INK : MUTED, 22);
         FrameLayout.LayoutParams silp = new FrameLayout.LayoutParams(dp(22), dp(22));
         silp.gravity = Gravity.CENTER;
         searchIcon.setLayoutParams(silp);
         searchBtn.addView(searchIcon);
         searchBtn.setContentDescription("Search agents");
+        if (SakugaUi.on()) {
+            searchBtn.setBackground(SakugaUi.squareButton(this));
+            SakugaUi.attachPressOnly(searchBtn);
+        }
         searchBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
         searchBtn.setOnClickListener(v -> {
             boolean show = searchInput.getVisibility() != View.VISIBLE;
@@ -600,14 +805,26 @@ public class MainActivity extends Activity implements TeamPage.Host {
         searchInput.setTextColor(Theme.TEXT);
         searchInput.setHintTextColor(MUTED);
         searchInput.setTextSize(15);
-        GradientDrawable sbg = new GradientDrawable();
-        sbg.setCornerRadius(dp(22));
-        sbg.setColor(Theme.INPUT);
-        sbg.setStroke(dp(1), Theme.BORDER);
-        searchInput.setBackground(sbg);
-        searchInput.setPadding(dp(16), dp(10), dp(16), dp(10));
+        if (SakugaUi.on()) {
+            final SakugaUi.PanelDrawable sbg =
+                SakugaUi.panel(this, Theme.SAKUGA_CARD);
+            searchInput.setBackground(sbg);
+            searchInput.setPadding(dp(16), dp(10), dp(21), dp(15));
+            searchInput.setOnFocusChangeListener((v, hasFocus) ->
+                sbg.setBorderColor(hasFocus
+                    ? Theme.SAKUGA_OCEAN : Theme.SAKUGA_INK));
+        } else {
+            GradientDrawable sbg = new GradientDrawable();
+            sbg.setCornerRadius(dp(22));
+            sbg.setColor(Theme.INPUT);
+            sbg.setStroke(dp(1), Theme.BORDER);
+            searchInput.setBackground(sbg);
+            searchInput.setPadding(dp(16), dp(10), dp(16), dp(10));
+        }
+        searchInput.setMinHeight(dp(52));
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
         slp.setMargins(dp(16), dp(4), dp(16), dp(8));
         searchInput.setLayoutParams(slp);
         searchInput.setVisibility(View.GONE);
@@ -649,11 +866,24 @@ public class MainActivity extends Activity implements TeamPage.Host {
         String[] keys = {"all", "agents", "team"};
         for (int i = 0; i < 3; i++) {
             final String key = keys[i];
-            TextView tab = new TextView(this);
+            TextView tab = SakugaUi.on()
+                ? new SakugaUi.SkewChip(this, Theme.SAKUGA_CARD, true)
+                : new TextView(this);
             tab.setText(labels[i]);
             tab.setTextSize(14);
             tab.setGravity(Gravity.CENTER);
-            tab.setPadding(dp(14), dp(7), dp(14), dp(7));
+            tab.setMinHeight(dp(48));
+            tab.setMinWidth(dp(48));
+            tab.setSingleLine(true);
+            tab.setPadding(dp(SakugaUi.on() ? 14 : 14), dp(7),
+                dp(SakugaUi.on() ? 19 : 14),
+                dp(SakugaUi.on() ? 12 : 7));
+            if (SakugaUi.on()) {
+                tab.setTypeface(SakugaUi.heavyCondensed());
+                tab.setLetterSpacing(0.02f);
+                SakugaUi.attachPrimary(tab,
+                    "\u30b7\u30e3\u30c3");
+            }
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -668,7 +898,13 @@ public class MainActivity extends Activity implements TeamPage.Host {
             folders.addView(tab);
         }
         homeFolders = folders;
-        col.addView(folders);
+        // v58: tabs scroll sideways instead of overflowing on
+        // small screens / 130% font (rail now takes 72dp).
+        android.widget.HorizontalScrollView folderScroll =
+            new android.widget.HorizontalScrollView(this);
+        folderScroll.setHorizontalScrollBarEnabled(false);
+        folderScroll.addView(folders);
+        col.addView(folderScroll);
         styleFolders();
 
         chatList = new LinearLayout(this);
@@ -677,13 +913,16 @@ public class MainActivity extends Activity implements TeamPage.Host {
         chatList.setLayoutParams(new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT));
-        chatList.setPadding(0, dp(2), 0, dp(88)); // room for FAB
+        chatList.setPadding(SakugaUi.on() ? dp(12) : 0, dp(2),
+            SakugaUi.on() ? dp(12) : 0, dp(88)); // room for FAB
         col.addView(chatList);
 
         ScrollView scroll = new ScrollView(this);
         homeScroll = scroll;
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(BG);
+        if (SakugaUi.on()) scroll.setBackground(
+            new SakugaUi.GridDrawable(this));
+        else scroll.setBackgroundColor(BG);
         scroll.addView(col);
         return scroll;
     }
@@ -693,7 +932,17 @@ public class MainActivity extends Activity implements TeamPage.Host {
         for (int i = 0; i < 3; i++) {
             if (folderTabs[i] == null) continue;
             boolean active = keys[i].equals(folder);
-            folderTabs[i].setTextColor(active ? Theme.TEXT : MUTED);
+            if (SakugaUi.on()
+                    && folderTabs[i] instanceof SakugaUi.SkewChip) {
+                // Selected = ocean fill, white text, hard shadow.
+                ((SakugaUi.SkewChip) folderTabs[i]).setFill(active
+                    ? Theme.SAKUGA_OCEAN_TEXT_BG : Theme.SAKUGA_CARD);
+                folderTabs[i].setTextColor(active
+                    ? 0xFFFFFFFF : Theme.SAKUGA_INK);
+                folderTabs[i].setTypeface(SakugaUi.heavyCondensed());
+                continue;
+            }
+            folderTabs[i].setTextColor(active ? Theme.ON_ACCENT : MUTED);
             folderTabs[i].setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             GradientDrawable bg = new GradientDrawable();
             bg.setCornerRadius(dp(16));
@@ -702,7 +951,44 @@ public class MainActivity extends Activity implements TeamPage.Host {
         }
     }
 
+    private String homeSig() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(folder).append('|').append(searchQuery).append('|')
+          .append(currentTab).append('|');
+        for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+            if (!store.isNamedAgent(s)) continue;
+            UsageStore.Entry u = UsageStore.get(this, s);
+            sb.append(s).append(':').append(store.name(s)).append(':')
+              .append(store.role(s)).append(':').append(store.color(s))
+              .append(':').append(store.lastOpened(s)).append(':')
+              .append(u.percent).append(':').append(u.updated)
+              .append(':').append(SilentUsage.isUpdating(s))
+              .append(':').append(SilentUsage.lastFailed(s))
+              .append(';');
+        }
+        try {
+            org.json.JSONArray teams = teamStore.teams();
+            for (int i = 0; i < teams.length(); i++) {
+                org.json.JSONObject tm = teams.optJSONObject(i);
+                if (tm == null) continue;
+                String id = tm.optString("id");
+                sb.append(id).append(':').append(teamStore.teamName(id))
+                  .append(':').append(teamStore.teamLastTs(id)).append(':')
+                  .append(teamStore.teamPreview(id)).append(';');
+            }
+        } catch (Throwable ignored) { }
+        return sb.toString();
+    }
+
     private void buildGrid() { // kept name: home rebuild entry point
+        String sig = homeSig();
+        if (!V47.shouldRebuild(homeSignature, sig, homeDirty)) {
+            // Unchanged: no row/rail churn (back-arrow hang root).
+            try { buildRailAgents(); } catch (Throwable ignored) { }
+            return;
+        }
+        homeSignature = sig;
+        homeDirty = false;
         try { buildChatList(); } catch (Throwable e) {
             Diagnostics.log("home buildChatList failed: " + e);
         }
@@ -710,6 +996,8 @@ public class MainActivity extends Activity implements TeamPage.Host {
             Diagnostics.log("rail build failed: " + e);
         }
     }
+
+    void markHomeDirty() { homeDirty = true; }
 
     private void buildChatList() {
         if (chatList == null) return;
@@ -786,10 +1074,16 @@ public class MainActivity extends Activity implements TeamPage.Host {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(14), dp(9), dp(14), dp(9));
+        row.setPadding(dp(14), dp(SakugaUi.on() ? 12 : 9),
+            dp(SakugaUi.on() ? 19 : 14),
+            dp(SakugaUi.on() ? 17 : 9));
         row.setClickable(true);
         row.setFocusable(true);
-        row.setBackground(ripple(null));
+        row.setMinimumHeight(dp(48));
+        if (SakugaUi.on()) {
+            row.setBackground(SakugaUi.panelCard(this));
+            SakugaUi.attachPressOnly(row);
+        } else row.setBackground(ripple(null));
         row.setOnClickListener(v -> openTeam(teamId));
         row.setOnLongClickListener(v -> { teamMenu(teamId); return true; });
 
@@ -840,7 +1134,19 @@ public class MainActivity extends Activity implements TeamPage.Host {
         nameView.setTypeface(Typeface.DEFAULT_BOLD);
         nameView.setMaxLines(1);
         nameView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        texts.addView(nameView);
+        if (SakugaUi.on()) {
+            LinearLayout nameRow = new LinearLayout(this);
+            nameRow.setOrientation(LinearLayout.HORIZONTAL);
+            nameRow.setGravity(Gravity.CENTER_VERTICAL);
+            nameView.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            nameRow.addView(nameView);
+            TextView teamTag = SakugaUi.badge(this, "TEAM", true);
+            nameRow.addView(teamTag);
+            texts.addView(nameRow);
+        } else {
+            texts.addView(nameView);
+        }
         TextView sub = new TextView(this);
         sub.setText(named + (named == 1 ? " member" : " members")
             + "  •  " + teamStore.teamPreview(teamId));
@@ -857,9 +1163,11 @@ public class MainActivity extends Activity implements TeamPage.Host {
             time.setText(chatTime(ts));
             time.setTextColor(MUTED);
             time.setTextSize(12);
-            time.setMaxLines(1);
+            if (SakugaUi.on()) time.setTypeface(SakugaUi.mono());
+            time.setSingleLine(true);
             time.setGravity(Gravity.END);
-            time.setLayoutParams(new LinearLayout.LayoutParams(dp(68),
+            time.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
             row.addView(time);
         }
@@ -874,6 +1182,12 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     private View rowDivider() {
         View d = new View(this);
+        if (SakugaUi.on()) {
+            // Panel cards carry their own borders; just space.
+            d.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(10)));
+            return d;
+        }
         d.setBackgroundColor(Theme.BORDER);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(1));
@@ -891,10 +1205,16 @@ public class MainActivity extends Activity implements TeamPage.Host {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(14), dp(9), dp(14), dp(9));
+        row.setPadding(dp(14), dp(SakugaUi.on() ? 12 : 9),
+            dp(SakugaUi.on() ? 19 : 14),
+            dp(SakugaUi.on() ? 17 : 9));
         row.setClickable(true);
         row.setFocusable(true);
-        row.setBackground(ripple(null));
+        row.setMinimumHeight(dp(48));
+        if (SakugaUi.on()) {
+            row.setBackground(SakugaUi.panelCard(this));
+            SakugaUi.attachPressOnly(row);
+        } else row.setBackground(ripple(null));
         row.setOnClickListener(v -> openSlot(s, null));
         row.setOnLongClickListener(v -> { showProfileEditor(s); return true; });
 
@@ -906,11 +1226,15 @@ public class MainActivity extends Activity implements TeamPage.Host {
             pilp.gravity = Gravity.CENTER;
             plusIcon.setLayoutParams(pilp);
             plus.addView(plusIcon);
-            GradientDrawable pbg = new GradientDrawable();
-            pbg.setShape(GradientDrawable.OVAL);
-            pbg.setColor(Theme.CARD);
-            pbg.setStroke(dp(1), Theme.BORDER);
-            plus.setBackground(pbg);
+            if (SakugaUi.on()) {
+                plus.setBackground(SakugaUi.squareButton(this));
+            } else {
+                GradientDrawable pbg = new GradientDrawable();
+                pbg.setShape(GradientDrawable.OVAL);
+                pbg.setColor(Theme.CARD);
+                pbg.setStroke(dp(1), Theme.BORDER);
+                plus.setBackground(pbg);
+            }
             plus.setLayoutParams(new LinearLayout.LayoutParams(dp(56), dp(56)));
             row.addView(plus);
         } else {
@@ -945,7 +1269,18 @@ public class MainActivity extends Activity implements TeamPage.Host {
             .getRelativeTimeSpanString(opened, System.currentTimeMillis(),
                 DateUtils.MINUTE_IN_MILLIS);
         else status = "tap to open";
-        sub.setText(role.isEmpty() || empty ? status : role + "  •  " + status);
+        String usageTxt = "";
+        if (!empty && UsageStore.showRings(this)) {
+            UsageStore.Entry ue = UsageStore.get(this, slot);
+            // Usage+age FIRST so ellipsize on small screens /
+            // 130% font can never hide the age.
+            usageTxt = V47.usageAgeLabel(ue.percent,
+                ue.updated, System.currentTimeMillis(),
+                SilentUsage.isUpdating(slot),
+                SilentUsage.lastFailed(slot)) + "  •  ";
+        }
+        sub.setText(usageTxt + (role.isEmpty() || empty ? status
+            : role + "  •  " + status));
         sub.setTextColor(recent && !empty ? Theme.ACCENT_LIGHT : MUTED);
         sub.setTextSize(14);
         sub.setMaxLines(1);
@@ -959,31 +1294,45 @@ public class MainActivity extends Activity implements TeamPage.Host {
         right.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         // Fixed-width time column (v8): "5:13 PM" was truncated to "5"
         // at the right edge because the column wrapped to content.
-        right.setLayoutParams(new LinearLayout.LayoutParams(dp(68),
+        // v58: wrap-content time column (fixed 68dp clipped
+        // mono "12:45 PM" at 130% font); name/sub ellipsize.
+        right.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT));
         if (opened > 0 && !empty) {
             TextView time = new TextView(this);
             time.setText(chatTime(opened));
             time.setTextColor(recent ? Theme.ACCENT_LIGHT : MUTED);
             time.setTextSize(12);
-            time.setMaxLines(1);
+            if (SakugaUi.on()) time.setTypeface(SakugaUi.mono());
+            time.setSingleLine(true);
             time.setGravity(Gravity.END);
             time.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
             right.addView(time);
         }
         if (recent) {
-            TextView badge = new TextView(this);
-            badge.setText("");
-            badge.setTextColor(Theme.ON_ACCENT);
-            badge.setTextSize(9);
-            badge.setGravity(Gravity.CENTER);
-            GradientDrawable bbg = new GradientDrawable();
-            bbg.setShape(GradientDrawable.OVAL);
-            bbg.setColor(Theme.ACCENT);
-            badge.setBackground(bbg);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(18), dp(18));
+            TextView badge;
+            if (SakugaUi.on()) {
+                // Coral starburst unread/recent marker.
+                badge = new SakugaUi.Starburst(this);
+                badge.setText("!");
+                badge.setContentDescription("Recently active");
+            } else {
+                badge = new TextView(this);
+                badge.setText("");
+                badge.setTextColor(Theme.ON_ACCENT);
+                badge.setTextSize(12);
+                badge.setGravity(Gravity.CENTER);
+                GradientDrawable bbg = new GradientDrawable();
+                bbg.setShape(GradientDrawable.OVAL);
+                bbg.setColor(Theme.ACCENT);
+                badge.setBackground(bbg);
+            }
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                dp(SakugaUi.on() ? 30 : 18),
+                dp(SakugaUi.on() ? 30 : 18));
             blp.gravity = Gravity.END;
             blp.setMargins(0, dp(5), 0, 0);
             badge.setLayoutParams(blp);
@@ -1009,8 +1358,36 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     // ---------- Page switching ----------
 
+    /** Rail tap: reset back history to this root destination. */
+    private void showRoot(String tab) {
+        navStack.resetRoot(tab);
+        applyPage(tab);
+    }
+
+    private void navigateDest(String dest) {
+        String tab = V47.destTab(dest);
+        if ("team".equals(tab)) {
+            String tid = V47.destTeam(dest);
+            if (!tid.isEmpty() && teamStore.teamExists(tid)) {
+                currentTeamId = tid;
+                teamPage.setTeam(tid);
+            }
+        }
+        applyPage(tab);
+    }
+
     private void showPage(String tab) {
+        String dest = V47.dest(tab,
+            "team".equals(tab) ? currentTeamId : "");
+        navStack.push(dest);
+        applyPage(tab);
+    }
+
+    private void applyPage(String tab) {
+        long navStart = System.currentTimeMillis();
         currentTab = tab;
+        Phase6.setForeground(true,
+            "team".equals(tab) ? currentTeamId : "");
         // v15: exactly one page in the frame at a time.
         View page = "team".equals(tab) ? teamView
             : "about".equals(tab) ? aboutPage
@@ -1044,7 +1421,10 @@ public class MainActivity extends Activity implements TeamPage.Host {
             refreshDownloads();
             downloadsHandler.postDelayed(downloadsPoll, 700);
         }
-        try { buildRailAgents(); } catch (Throwable ignored) { }
+        if (!"slots".equals(tab)) {
+            try { buildRailAgents(); } catch (Throwable ignored) { }
+        }
+        lastNavMs = System.currentTimeMillis() - navStart;
     }
 
     /** v18: one bounded diagnostics line per home show, after layout,
@@ -1107,7 +1487,11 @@ public class MainActivity extends Activity implements TeamPage.Host {
     private ScrollView buildDownloadsPage() {
         ScrollView sv = new ScrollView(this);
         sv.setFillViewport(true);
+        if (SakugaUi.on()) sv.setBackground(
+            new SakugaUi.GridDrawable(this));
         LinearLayout col = new LinearLayout(this);
+        if (SakugaUi.on()) col.setBackground(
+            new SakugaUi.GridDrawable(this));
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.TOP);
         col.setPadding(0, dp(10), 0, dp(28));
@@ -1115,10 +1499,12 @@ public class MainActivity extends Activity implements TeamPage.Host {
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT));
         TextView title = new TextView(this);
-        title.setText("Downloads");
+        title.setText(SakugaUi.on() ? "DOWNLOADS" : "Downloads");
         title.setTextColor(Theme.TEXT);
         title.setTextSize(22);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTypeface(SakugaUi.on()
+            ? SakugaUi.heavyCondensed() : Typeface.DEFAULT_BOLD);
+        if (SakugaUi.on()) title.setLetterSpacing(0.02f);
         title.setPadding(dp(16), dp(8), dp(16), dp(2));
         col.addView(title);
         TextView sub = new TextView(this);
@@ -1161,7 +1547,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         if (downloadsList == null) return;
         try {
             downloadsList.removeAllViews();
-            java.util.List<Downloads.Entry> entries = Downloads.list(this);
+            java.util.List<Downloads.Entry> entries = DownloadsFacade.list(this);
             if (entries.isEmpty()) {
                 LinearLayout emptyCol = new LinearLayout(this);
                 emptyCol.setOrientation(LinearLayout.VERTICAL);
@@ -1208,15 +1594,27 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
         TextView icon = new TextView(this);
         icon.setText(downloadKindLabel(e));
-        icon.setTextColor(e.isApk() ? Theme.ON_ACCENT : Theme.ACCENT_LIGHT);
-        icon.setTextSize(11);
-        icon.setTypeface(Typeface.DEFAULT_BOLD);
+        icon.setTextColor(SakugaUi.on()
+            ? (e.isApk() ? 0xFFFFFFFF : Theme.SAKUGA_INK)
+            : (e.isApk() ? Theme.ON_ACCENT : Theme.ACCENT_LIGHT));
+        icon.setTextSize(12); // v58: 12sp floor all themes
+        icon.setSingleLine(true);
+        icon.setTypeface(SakugaUi.on()
+            ? SakugaUi.monoBold() : Typeface.DEFAULT_BOLD);
         icon.setGravity(Gravity.CENTER);
-        GradientDrawable ibg = new GradientDrawable();
-        ibg.setCornerRadius(dp(12));
-        ibg.setColor(e.isApk() ? Theme.ACCENT : Theme.CARD);
-        ibg.setStroke(dp(1), Theme.BORDER);
-        icon.setBackground(ibg);
+        if (SakugaUi.on()) {
+            SakugaUi.PanelDrawable ibg = SakugaUi.panel(this,
+                e.isApk() ? Theme.SAKUGA_OCEAN_TEXT_BG
+                    : Theme.SAKUGA_RAIL);
+            ibg.setShadowDp(0f);
+            icon.setBackground(ibg);
+        } else {
+            GradientDrawable ibg = new GradientDrawable();
+            ibg.setCornerRadius(dp(12));
+            ibg.setColor(e.isApk() ? Theme.ACCENT : Theme.CARD);
+            ibg.setStroke(dp(1), Theme.BORDER);
+            icon.setBackground(ibg);
+        }
         icon.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
         row.addView(icon);
 
@@ -1230,9 +1628,12 @@ public class MainActivity extends Activity implements TeamPage.Host {
         name.setTextColor(Theme.TEXT);
         name.setTextSize(15);
         name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(name);
         TextView status = new TextView(this);
         status.setTextSize(12);
+        status.setMaxLines(2);
+        status.setEllipsize(android.text.TextUtils.TruncateAt.END);
         status.setPadding(0, dp(2), 0, 0);
         String when = chatTime(e.created);
         switch (e.status) {
@@ -1254,10 +1655,13 @@ public class MainActivity extends Activity implements TeamPage.Host {
                 status.setText("Cancelled • " + when);
                 break;
             default:
-                status.setTextColor(MUTED);
+                // v51 polish: failed is the state that needs the
+                // eye — danger colour (contrast-checked both
+                // themes), not muted grey like done/cancelled.
+                status.setTextColor(Theme.DANGER);
                 status.setText("Failed"
                     + (e.error.isEmpty() ? "" : ": " + e.error)
-                    + " • " + when);
+                    + " • " + when + " • tap Retry");
                 break;
         }
         texts.addView(status);
@@ -1290,9 +1694,9 @@ public class MainActivity extends Activity implements TeamPage.Host {
             cancel.addView(cancelIcon);
             cancel.setContentDescription("Cancel download");
             cancel.setLayoutParams(
-                new LinearLayout.LayoutParams(dp(42), dp(42)));
+                new LinearLayout.LayoutParams(dp(48), dp(48)));
             cancel.setOnClickListener(v -> {
-                Downloads.requestCancel(this, e.id);
+                DownloadsFacade.cancel(this, e.id);
                 refreshDownloads();
             });
             row.addView(cancel);
@@ -1300,7 +1704,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
                 || "cancelled".equals(e.status)) {
             TextView retry = new TextView(this);
             retry.setText("Retry");
-            retry.setTextColor(Theme.TEXT);
+            retry.setTextColor(Theme.ON_ACCENT);
             retry.setTextSize(13);
             retry.setTypeface(Typeface.DEFAULT_BOLD);
             retry.setGravity(Gravity.CENTER);
@@ -1309,13 +1713,15 @@ public class MainActivity extends Activity implements TeamPage.Host {
             rbg.setColor(Theme.ACCENT);
             retry.setBackground(rbg);
             retry.setPadding(dp(12), dp(8), dp(12), dp(8));
+            retry.setMinHeight(dp(48));
+            retry.setMinWidth(dp(48));
             retry.setOnClickListener(v -> retryDownload(e));
             row.addView(retry);
         } else {
             ImageView chevron = Icons.view(this, R.drawable.ic_chevron_right,
                 MUTED, 20);
             chevron.setLayoutParams(
-                new LinearLayout.LayoutParams(dp(28), dp(42)));
+                new LinearLayout.LayoutParams(dp(28), dp(48)));
             row.addView(chevron);
         }
 
@@ -1339,55 +1745,23 @@ public class MainActivity extends Activity implements TeamPage.Host {
     }
 
     private void openDownload(Downloads.Entry e) {
-        Uri uri = downloadUri(e);
-        if (uri == null) {
-            TopToast.show(this, "File is missing", true);
-            return;
-        }
-        if (e.isApk() && android.os.Build.VERSION.SDK_INT >= 26
-                && !getPackageManager().canRequestPackageInstalls()) {
-            Ui.builder(this)
-                .setTitle("Allow installs from znode?")
-                .setMessage("Android needs your permission before znode "
-                    + "can open an APK installer. Allow it on the next "
-                    + "screen, come back, and tap the APK again. "
-                    + "Android still asks before every install.")
-                .setPositiveButton("Open settings", (d, w) -> {
-                    try {
-                        Intent i = new Intent(
-                            android.provider.Settings
-                                .ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                            Uri.parse("package:" + getPackageName()));
-                        startActivity(i);
-                    } catch (Throwable t) {
-                        TopToast.show(this, "Could not open install settings", true);
-                    }
-                })
-                .setNegativeButton("Not now", null)
-                .show();
-            return;
-        }
-        try {
-            Intent i = new Intent(Intent.ACTION_VIEW);
-            i.setDataAndType(uri, e.mime);
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                | Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-            Diagnostics.log("download open name=" + e.name
-                + " apk=" + e.isApk());
-        } catch (Throwable t) {
-            TopToast.show(this, "No app can open " + e.name, true);
-            Diagnostics.log("download open failed name=" + e.name
-                + ": " + t);
-        }
+        // v47 unified: Downloads page verifies znode APKs exactly
+        // like the bubble (Downloads.openEntry) before install.
+        DownloadsFacade.open(this, e);
     }
 
     private void retryDownload(Downloads.Entry e) {
-        if (e.slot < 1 || e.slot > SlotStore.SLOT_COUNT) {
-            TopToast.show(this, "Link expired — tap the file in chat again", true);
+        boolean isUpdate = e.updateSha256 != null
+            && !e.updateSha256.isEmpty();
+        int target = V47.downloadRetrySlot(e.slot, isUpdate,
+            SlotStore.SLOT_COUNT);
+        if (target == 0) {
+            TopToast.show(this, isUpdate
+                ? "Update download — check for updates again in Settings"
+                : "Link expired — tap the file in chat again", true);
             return;
         }
-        openSlot(e.slot, "download-retry", e.id);
+        openSlot(target, "download-retry", e.id);
     }
 
     private void downloadMenu(Downloads.Entry e) {
@@ -1453,12 +1827,27 @@ public class MainActivity extends Activity implements TeamPage.Host {
                         new File(e.path).delete();
                     }
                 } catch (Throwable ignored) { }
-                Downloads.remove(this, e.id);
+                DownloadsFacade.remove(this, e.id);
                 Diagnostics.log("download deleted name=" + e.name);
                 refreshDownloads();
             })
             .setNegativeButton("Cancel", null)
             .show();
+    }
+
+    /** v54 Sakuga: turn a settings row into a manga panel card
+     *  with side margins. No-op in Dark/Nord. */
+    private void sakugaSettingsPanel(View row) {
+        if (!SakugaUi.on()) return;
+        row.setBackground(SakugaUi.panelCard(this));
+        row.setPadding(row.getPaddingLeft(), row.getPaddingTop(),
+            row.getPaddingRight() + dp(5),
+            row.getPaddingBottom() + dp(5));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(16), 0, dp(16), dp(10));
+        row.setLayoutParams(lp);
     }
 
     private View settingsActionRow(int icon, String title, String detail,
@@ -1472,23 +1861,44 @@ public class MainActivity extends Activity implements TeamPage.Host {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), dp(12), dp(16), dp(12));
+        row.setPadding(dp(16), dp(12),
+            dp(SakugaUi.on() ? 21 : 16),
+            dp(SakugaUi.on() ? 17 : 12));
         row.setClickable(true);
         row.setFocusable(true);
         row.setMinimumHeight(dp(56));
         row.setContentDescription(title);
-        row.setBackground(ripple(null));
+        if (SakugaUi.on()) {
+            // Setting row = manga panel card.
+            row.setBackground(SakugaUi.panelCard(this));
+            SakugaUi.attachPressOnly(row);
+            LinearLayout.LayoutParams rlp =
+                new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            rlp.setMargins(dp(16), 0, dp(16), dp(10));
+            row.setLayoutParams(rlp);
+        } else row.setBackground(ripple(null));
         FrameLayout iconView = new FrameLayout(this);
-        ImageView iconImg = Icons.view(this, icon, Theme.ACCENT_LIGHT, 20);
+        ImageView iconImg = Icons.view(this, icon,
+            SakugaUi.on() ? Theme.SAKUGA_INK
+                : Theme.ACCENT_LIGHT, 20);
         FrameLayout.LayoutParams iilp = new FrameLayout.LayoutParams(dp(20), dp(20));
         iilp.gravity = Gravity.CENTER;
         iconImg.setLayoutParams(iilp);
         iconView.addView(iconImg);
-        GradientDrawable ibg = new GradientDrawable();
-        ibg.setShape(GradientDrawable.OVAL);
-        ibg.setColor(Theme.CARD);
-        ibg.setStroke(dp(1), Theme.BORDER);
-        iconView.setBackground(ibg);
+        if (SakugaUi.on()) {
+            SakugaUi.PanelDrawable ibg = new SakugaUi.PanelDrawable(
+                this, Theme.SAKUGA_RAIL, 8f, false);
+            ibg.setShadowDp(0f);
+            iconView.setBackground(ibg);
+        } else {
+            GradientDrawable ibg = new GradientDrawable();
+            ibg.setShape(GradientDrawable.OVAL);
+            ibg.setColor(Theme.CARD);
+            ibg.setStroke(dp(1), Theme.BORDER);
+            iconView.setBackground(ibg);
+        }
         iconView.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(40)));
         row.addView(iconView);
         LinearLayout texts = new LinearLayout(this);
@@ -1500,6 +1910,8 @@ public class MainActivity extends Activity implements TeamPage.Host {
         titleView.setText(title);
         titleView.setTextColor(Theme.TEXT);
         titleView.setTextSize(16);
+        if (SakugaUi.on())
+            titleView.setTypeface(Typeface.DEFAULT_BOLD);
         texts.addView(titleView);
         TextView detailView = new TextView(this);
         detailView.setText(detail);
@@ -1512,7 +1924,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         }
         row.addView(texts);
         ImageView chevron = Icons.view(this, R.drawable.ic_chevron_right,
-            MUTED, 20);
+            SakugaUi.on() ? Theme.SAKUGA_INK : MUTED, 20);
         row.addView(chevron);
         row.setOnClickListener(action);
         return row;
@@ -1523,9 +1935,13 @@ public class MainActivity extends Activity implements TeamPage.Host {
     private ScrollView buildAboutPage() {
         ScrollView sv = new ScrollView(this);
         sv.setFillViewport(true);
+        if (SakugaUi.on()) sv.setBackground(
+            new SakugaUi.GridDrawable(this));
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.TOP);
+        if (SakugaUi.on()) col.setBackground(
+            new SakugaUi.GridDrawable(this));
         col.setPadding(0, dp(10), 0, dp(28));
         col.setLayoutParams(new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1540,17 +1956,24 @@ public class MainActivity extends Activity implements TeamPage.Host {
         logo.setImageResource(R.drawable.znode_logo);
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         logo.setContentDescription("znode logo");
-        GradientDrawable logoBg = new GradientDrawable();
-        logoBg.setCornerRadius(dp(18));
-        logoBg.setColor(Theme.CARD_TOP);
-        logoBg.setStroke(dp(1), Theme.BORDER);
-        logo.setBackground(logoBg);
-        logo.setPadding(dp(4), dp(4), dp(4), dp(4));
+        if (SakugaUi.on()) {
+            logo.setBackground(null);
+            logo.setPadding(0, 0, 0, 0);
+        } else {
+            GradientDrawable logoBg = new GradientDrawable();
+            logoBg.setCornerRadius(dp(18));
+            logoBg.setColor(Theme.CARD_TOP);
+            logoBg.setStroke(dp(1), Theme.BORDER);
+            logo.setBackground(logoBg);
+            logo.setPadding(dp(4), dp(4), dp(4), dp(4));
+        }
         logo.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(64)));
         profile.addView(logo);
         LinearLayout ptexts = new LinearLayout(this);
         ptexts.setOrientation(LinearLayout.VERTICAL);
         ptexts.setPadding(dp(14), 0, 0, 0);
+        ptexts.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         // Tile logo only here too (v12) — no wordmark repeated beside it.
         TextView psub = new TextView(this);
         psub.setText("Installed version " + UpdateCheck.currentVersion(this)
@@ -1599,7 +2022,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         // v44 Phase 6: polish/security/reach (opt-in defaults).
         col.addView(Ui.sectionHeader(this, "Polish & security"));
         col.addView(settingsActionRow(R.drawable.ic_settings,
-            Phase6.t(this, "app_lock"),
+            "App lock",
             Phase6.lockEnabled(this)
                 ? "On — PIN"
                     + (Phase6.biometricEnabled(this)
@@ -1607,15 +2030,13 @@ public class MainActivity extends Activity implements TeamPage.Host {
                 : "Off — set a PIN, optional fingerprint/face",
             v -> Phase6.showLockSheet(this, this::recreate)));
         col.addView(settingsActionRow(R.drawable.ic_layers,
-            Phase6.t(this, "appearance"),
-            "Theme " + Phase6.themeMode(this) + " · "
-                + ("bn".equals(Phase6.language(this))
-                    ? "বাংলা core labels" : "English")
+            "Appearance",
+            "Theme " + Theme.modeLabel(Phase6.themeMode(this))
                 + " · font " + Math.round(Phase6.fontScale(this) * 100)
                 + "%",
             v -> Phase6.showAppearanceSheet(this)));
         col.addView(settingsActionRow(R.drawable.ic_bell,
-            Phase6.t(this, "notifications"),
+            "Notifications",
             Phase6.notificationsEnabled(this)
                 ? "Team finished/blocked, grouped"
                     + (Phase6.quietEnabled(this)
@@ -1623,16 +2044,16 @@ public class MainActivity extends Activity implements TeamPage.Host {
                 : "Off",
             v -> Phase6.showNotificationsSheet(this)));
         col.addView(settingsActionRow(R.drawable.ic_pin,
-            Phase6.t(this, "shortcuts"),
+            "Shortcuts",
             "Long-press the znode icon, or pin an agent/team here",
             v -> Phase6.showShortcutsSheet(this, store, teamStore)));
         col.addView(settingsActionRow(R.drawable.ic_activity,
-            Phase6.t(this, "health"),
+            "Login health & storage",
             "Per-agent profile/legacy state, storage, clear caches "
                 + "(logins kept)",
             v -> Phase6.showHealthSheet(this, store)));
         col.addView(settingsActionRow(R.drawable.ic_book_open,
-            Phase6.t(this, "welcome"),
+            "Welcome guide",
             "Replay the first-run guide",
             v -> Phase6.showOnboarding(this, this::addAgent)));
 
@@ -1716,15 +2137,19 @@ public class MainActivity extends Activity implements TeamPage.Host {
         diagHint.setPadding(0, dp(3), 0, 0);
         diagSection.addView(diagHint);
         diagnosticsView = new TextView(this);
-        diagnosticsView.setTextSize(11);
+        diagnosticsView.setTextSize(SakugaUi.on() ? 12 : 11);
         diagnosticsView.setTextColor(MUTED);
         diagnosticsView.setTypeface(Typeface.MONOSPACE);
         diagnosticsView.setTextIsSelectable(true);
-        GradientDrawable diagBg = new GradientDrawable();
-        diagBg.setCornerRadius(dp(12));
-        diagBg.setColor(CARD);
-        diagBg.setStroke(dp(1), Theme.BORDER);
-        diagnosticsView.setBackground(diagBg);
+        if (SakugaUi.on()) {
+            diagnosticsView.setBackground(SakugaUi.panelCard(this));
+        } else {
+            GradientDrawable diagBg = new GradientDrawable();
+            diagBg.setCornerRadius(dp(12));
+            diagBg.setColor(CARD);
+            diagBg.setStroke(dp(1), Theme.BORDER);
+            diagnosticsView.setBackground(diagBg);
+        }
         diagnosticsView.setPadding(dp(12), dp(10), dp(12), dp(10));
         LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1786,6 +2211,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         results.setOrientation(LinearLayout.VERTICAL);
         col.addView(results);
         android.app.Dialog dialog = Ui.showSheet(this, col);
+        final int[] searchGen = {0};
         input.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence c,
                     int a, int b, int d) { }
@@ -1793,13 +2219,27 @@ public class MainActivity extends Activity implements TeamPage.Host {
                     int a, int b, int d) { }
             @Override public void afterTextChanged(Editable e) {
                 String q = e.toString().trim();
-                results.removeAllViews();
-                if (q.length() < 2) return;
+                final int gen = ++searchGen[0];
+                if (pendingSearch != null)
+                    searchHandler.removeCallbacks(pendingSearch);
+                if (q.length() < 2) {
+                    results.removeAllViews();
+                    return;
+                }
+                // v47 debounce: one search per pause, not per key.
+                pendingSearch = () -> {
+                lastSearchRunAt = System.currentTimeMillis();
                 new Thread(() -> {
+                    long t0 = System.currentTimeMillis();
                     java.util.List<DataDb.Hit> hits =
                         DataDb.get(MainActivity.this)
                             .search(MainActivity.this, q, 40);
+                    lastSearchTookMs =
+                        System.currentTimeMillis() - t0;
                     runOnUiThread(() -> {
+                        if (gen != searchGen[0] || isFinishing()
+                                || isDestroyed()
+                                || !dialog.isShowing()) return;
                         results.removeAllViews();
                         if (hits.isEmpty()) {
                             TextView none = new TextView(MainActivity.this);
@@ -1816,29 +2256,35 @@ public class MainActivity extends Activity implements TeamPage.Host {
                             row.setTextColor(Theme.TEXT);
                             row.setTextSize(14);
                             row.setLineSpacing(0, 1.3f);
+                            row.setMinHeight(dp(48));
                             row.setPadding(dp(10), dp(10), dp(10), dp(10));
                             row.setOnClickListener(v -> {
                                 dialog.dismiss();
-                                openSearchHit(h);
+                                openSearchHit(h, q);
                             });
                             results.addView(row);
                         }
                     });
                 }).start();
+                };
+                searchHandler.postDelayed(pendingSearch, 250);
             }
         });
         input.requestFocus();
     }
 
-    private void openSearchHit(DataDb.Hit h) {
+    private void openSearchHit(DataDb.Hit h, String query) {
         try {
             DataDb.get(this).logActivity("search_open", h.kind);
             if ("agent".equals(h.kind)) {
                 openSlotNormal(Integer.parseInt(h.ref));
             } else if ("file".equals(h.kind)) {
                 showPage("downloads");
+                TopToast.show(this, "File: " + h.title, false);
             } else if (teamStore.teamById(h.ref) != null) {
                 openTeam(h.ref);
+                if (query != null && !query.isEmpty())
+                    teamPage.highlightSearch(query);
             } else {
                 showPage("slots");
             }
@@ -1857,7 +2303,11 @@ public class MainActivity extends Activity implements TeamPage.Host {
                 if (!store.isNamedAgent(s)) continue;
                 UsageStore.Entry e = UsageStore.get(this, s);
                 usage.append(store.name(s)).append(": ")
-                    .append(e.percentLabel()).append(" used, resets ")
+                    .append(V47.usageAgeLabel(e.percent, e.updated,
+                        System.currentTimeMillis(),
+                        SilentUsage.isUpdating(s),
+                        SilentUsage.lastFailed(s)))
+                    .append(" used, resets ")
                     .append(e.reset.isEmpty() ? "unknown" : e.reset)
                     .append(" · last 7 days ");
                 for (Object[] d : UsageStore.last7Days(e)) {
@@ -1871,10 +2321,13 @@ public class MainActivity extends Activity implements TeamPage.Host {
                 + "Agent opens: " + barLine(slots) + "\n"
                 + "Team rounds: " + barLine(rounds) + "\n\n"
                 + "Usage history\n" + usage;
-            runOnUiThread(() -> Ui.builder(this)
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                Ui.builder(this)
                 .setTitle("Monitor")
                 .setMessage(body)
-                .setPositiveButton("Close", null).show());
+                .setPositiveButton("Close", null).show();
+            });
         }).start();
     }
 
@@ -1928,6 +2381,8 @@ public class MainActivity extends Activity implements TeamPage.Host {
                     String json = BackupData.buildExport(this).toString(2);
                     try (java.io.OutputStream out =
                             getContentResolver().openOutputStream(uri)) {
+                        if (out == null) throw new IllegalStateException(
+                            "could not open export file");
                         out.write(json.getBytes(
                             java.nio.charset.StandardCharsets.UTF_8));
                     }
@@ -1935,22 +2390,29 @@ public class MainActivity extends Activity implements TeamPage.Host {
                     message = "Backup exported — teams, tasks and "
                         + "settings only, no logins.";
                 } else {
-                    StringBuilder sb = new StringBuilder();
+                    // Decode once at the end: decoding per chunk
+                    // corrupted multi-byte characters split across
+                    // the 8 KB boundary (v46 audit).
+                    java.io.ByteArrayOutputStream bos =
+                        new java.io.ByteArrayOutputStream();
                     try (InputStream in =
                             getContentResolver().openInputStream(uri)) {
+                        if (in == null) throw new IllegalStateException(
+                            "could not open backup file");
                         byte[] buf = new byte[8192];
                         int n;
                         while ((n = in.read(buf)) > 0) {
-                            sb.append(new String(buf, 0, n,
-                                java.nio.charset.StandardCharsets.UTF_8));
-                            if (sb.length() > 8 * 1024 * 1024) {
+                            bos.write(buf, 0, n);
+                            if (bos.size() > 8 * 1024 * 1024) {
                                 throw new IllegalStateException(
                                     "backup file too large");
                             }
                         }
                     }
                     BackupData.ImportResult r = BackupData.importMerge(
-                        this, new JSONObject(sb.toString()));
+                        this, new JSONObject(bos.toString(
+                            java.nio.charset.StandardCharsets.UTF_8
+                                .name())));
                     message = r.summary();
                 }
             } catch (Throwable t) {
@@ -1958,6 +2420,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             }
             String msg = message;
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 TopToast.show(this, msg, false);
                 try { teamStore.reload(); buildGrid(); }
                 catch (Throwable ignored) { }
@@ -2022,6 +2485,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         d.setLineSpacing(0, 1.3f); texts.addView(d);
         row.addView(texts);
         devToggle = new android.widget.Switch(this);
+        Ui.styleSwitch(devToggle);
         devToggle.setChecked(devModeEnabled());
         devToggle.setOnCheckedChangeListener((b, on) -> {
             if (devToggleSyncing) return;
@@ -2030,6 +2494,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
                 : "Developer mode off — Settings is clean again", false);
         });
         row.addView(devToggle);
+        sakugaSettingsPanel(row);
         return row;
     }
     // v37 dev only: signer cert SHA-256 fingerprint (read from
@@ -2056,6 +2521,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         d.setLineSpacing(0, 1.35f);
         d.setPadding(0, dp(3), 0, 0);
         row.addView(d);
+        sakugaSettingsPanel(row);
         return row;
     }
     private void refetchIdentities() {
@@ -2209,6 +2675,13 @@ public class MainActivity extends Activity implements TeamPage.Host {
                         + "teams and settings are untouched.")
                     .setPositiveButton("Swap", (d, w) -> {
                         EngineProfiles.swapProfiles(this, first, s2);
+                        MuseWebEngine.invalidate(first);
+                        MuseWebEngine.invalidate(s2);
+                        // v53 arch audit: swap must evict warm
+                        // pages + posters, else other account's
+                        // snapshot can flash as poster.
+                        WarmAgentCache.evict(first);
+                        WarmAgentCache.evict(s2);
                         refreshEngineRow();
                         TopToast.show(this, "Profiles swapped: "
                             + store.name(first) + " ↔ "
@@ -2245,6 +2718,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         d.setLineSpacing(0, 1.3f); texts.addView(d);
         row.addView(texts);
         android.widget.Switch sw = new android.widget.Switch(this);
+        Ui.styleSwitch(sw);
         sw.setChecked(EngineProfiles.enabled(this));
         sw.setOnCheckedChangeListener((b, on) -> {
             EngineProfiles.setEnabled(this, on);
@@ -2253,6 +2727,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
                 : "Headless off — team rounds use old slot screens", false);
         });
         row.addView(sw);
+        sakugaSettingsPanel(row);
         return row;
     }
 
@@ -2284,11 +2759,10 @@ public class MainActivity extends Activity implements TeamPage.Host {
             + "and roster intro, so members know each other. Ask team, Relay, "
             + "@Mention, or dedicate tasks to an owner. Long-press a team row "
             + "to rename, change members or delete. Stored only on this phone."));
-        list.addView(settingsRow(R.drawable.ic_settings, "App lock, theme & language",
+        list.addView(settingsRow(R.drawable.ic_settings, "App lock & theme",
             "Settings \u2192 Polish & security: optional PIN + "
-            + "fingerprint/face lock, dark/light/system theme, "
-            + "English/\u09ac\u09be\u0982\u09b2\u09be core labels and font size. "
-            + "Theme applies fully after restarting znode."));
+            + "fingerprint/face lock, Dark / Nord / Sakuga \u00b7 Ocean Soda / System theme "
+            + "and font size. Theme applies right away."));
         list.addView(settingsRow(R.drawable.ic_bell, "Notifications & shortcuts",
             "Team finished/blocked notifications are grouped and "
             + "quiet-hours aware. Long-press the znode home-screen "
@@ -2299,6 +2773,16 @@ public class MainActivity extends Activity implements TeamPage.Host {
             + "vs legacy state per agent. Clear caches keeps "
             + "cookies and logins. Legacy slot screens stay as "
             + "fallback until every agent is migrated."));
+        list.addView(settingsRow(R.drawable.ic_users, "Muse Network",
+            "If Muse Network is enabled on an account, it appears "
+            + "as its own tab inside that agent (Library moves to "
+            + "the spaces section; tabs can be reordered, so znode "
+            + "never assumes a tab position). Open the agent and "
+            + "tap Network there yourself — connections, invites "
+            + "and sharing stay in Muse's own approval flow. "
+            + "znode teams are a separate local relay on this "
+            + "phone; znode never auto-connects, auto-accepts or "
+            + "auto-approves anything on Muse Network."));
         list.addView(settingsRow(R.drawable.ic_rotate_cw,
             "Updates & rollback", Phase7.rollbackNote()));
         list.addView(settingsRow(R.drawable.ic_rotate_cw, "If a slot feels stuck",
@@ -2324,11 +2808,18 @@ public class MainActivity extends Activity implements TeamPage.Host {
         iilp.gravity = Gravity.CENTER;
         iconImg.setLayoutParams(iilp);
         iconView.addView(iconImg);
-        GradientDrawable ibg = new GradientDrawable();
-        ibg.setShape(GradientDrawable.OVAL);
-        ibg.setColor(Theme.CARD);
-        ibg.setStroke(dp(1), Theme.BORDER);
-        iconView.setBackground(ibg);
+        if (SakugaUi.on()) {
+            SakugaUi.PanelDrawable ibg = new SakugaUi.PanelDrawable(
+                this, Theme.SAKUGA_RAIL, 8f, false);
+            ibg.setShadowDp(0f);
+            iconView.setBackground(ibg);
+        } else {
+            GradientDrawable ibg = new GradientDrawable();
+            ibg.setShape(GradientDrawable.OVAL);
+            ibg.setColor(Theme.CARD);
+            ibg.setStroke(dp(1), Theme.BORDER);
+            iconView.setBackground(ibg);
+        }
         iconView.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(40)));
         row.addView(iconView);
         TextView titleView = new TextView(this);
@@ -2424,26 +2915,116 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     @Override public void onBackPressed() {
         if (downloadBubble != null && downloadBubble.handleBack()) return;
-        if (!"slots".equals(currentTab)) { showPage("slots"); return; }
+        if ("team".equals(currentTab) && teamPage != null
+                && teamPage.handleBack()) return;
+        if ("slots".equals(currentTab) && searchInput != null
+                && searchInput.getVisibility() == View.VISIBLE) {
+            searchInput.setVisibility(View.GONE);
+            searchInput.setText("");
+            searchQuery = "";
+            homeDirty = true;
+            buildGrid();
+            return;
+        }
+        String back = navStack.back();
+        if (back != null) {
+            navigateDest(back);
+            return;
+        }
+        if (!"slots".equals(currentTab)) { showRoot("slots"); return; }
         super.onBackPressed();
     }
 
     @Override protected void onPause() {
-        Phase6.noteBackground();
+        SilentUsage.clearForeground(this);
+        Phase6.setForeground(false, "");
+        Phase6.noteBackground(this);
         super.onPause();
         if (teamPage != null) teamPage.onHostPause();
         if (downloadBubble != null) downloadBubble.stop();
         downloadsHandler.removeCallbacks(downloadsPoll);
     }
 
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        // v50: moderate/UI-hidden/background keep warm pages;
+        // only severe pressure drops parked non-visible pages.
+        WarmAgentCache.trimForLevel(level, false, -1);
+        SilentUsage.trim();
+    }
+
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        WarmAgentCache.trimForLevel(V50.TRIM_COMPLETE, true, -1);
+        SilentUsage.trim();
+    }
+
+    @Override protected void onDestroy() {
+        // v51 arch audit: Main had no onDestroy; static usage
+        // listener + handlers retained dead activity.
+        SilentUsage.clearListener(this);
+        SilentUsage.clearForeground(this);
+        downloadsHandler.removeCallbacksAndMessages(null);
+        searchHandler.removeCallbacksAndMessages(null);
+        if (downloadBubble != null) downloadBubble.stop();
+        if (teamPage != null) teamPage.onHostDestroy();
+        super.onDestroy();
+    }
+
     @Override protected void onResume() {
         super.onResume();
+        Phase6.setForeground(true,
+            "team".equals(currentTab) ? currentTeamId : "");
         Phase6.maybeLock(this);
+        if (pendingRouteSlot > 0 && !Phase6.lockDue(this)) {
+            final int os = pendingRouteSlot;
+            final String ou = pendingRouteUrl;
+            final String ot = pendingRouteTeam;
+            pendingRouteSlot = 0; pendingRouteUrl = "";
+            pendingRouteTeam = "";
+            new android.os.Handler(android.os.Looper.getMainLooper())
+                .postDelayed(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (ou != null && TeamLinkStore.isSessionUrl(ou)) {
+                        if (!ot.isEmpty() && teamStore.teamExists(ot)) {
+                            currentTeamId = ot;
+                            currentTab = "team";
+                            teamPage.setTeam(ot);
+                        }
+                        openLinkedSession(os, ou);
+                    } else openSlot(os, null);
+                }, 350);
+        }
+        if (!pendingReturnDest.isEmpty()) {
+            String dest = pendingReturnDest;
+            pendingReturnDest = "";
+            if (!dest.equals(V47.dest(currentTab, currentTeamId)))
+                navigateDest(dest);
+        }
+        SilentUsage.setForeground(this);
+        SilentUsage.setListener(this, slot -> {
+            homeDirty = true;
+            if ("slots".equals(currentTab)) buildGrid();
+            else buildRailAgents();
+        });
+        // v50 Main foreground: stale (>60m) usage for ALL
+        // migrated agents sequentially (backoff cannot block
+        // the first trigger), then sequentially re-warm any
+        // migrated agent not parked (trim/process-death
+        // recovery) without hijacking the home UI.
+        SilentUsage.refreshStale(this);
+        WarmAgentCache.rewarm(this);
+        Diagnostics.log("warm-cache main-resume "
+            + WarmAgentCache.stats());
         Phase6.refreshShortcuts(this, store, teamStore);
         if (downloadBubble != null) downloadBubble.start();
         try { teamStore.reload(); } catch (Throwable ignored) { }
-        try { buildGrid(); } catch (Throwable e) {
-            Diagnostics.log("home buildGrid failed: " + e);
+        if ("slots".equals(currentTab)) {
+            try { buildGrid(); } catch (Throwable e) {
+                Diagnostics.log("home buildGrid failed: " + e);
+            }
+        } else {
+            try { buildRailAgents(); } catch (Throwable ignored) { }
         }
         try { teamPage.onResumeCheck(); } catch (Throwable e) {
             Diagnostics.log("team onResumeCheck failed: " + e);
@@ -2469,7 +3050,11 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     @Override public void openLinkedSession(int slot, String url) {
         store.markOpened(slot);
-        Intent i = new Intent(this, SlotStore.slotClass(slot));
+        Phase6.noteInternalNav();
+        pendingReturnDest = V47.dest(currentTab, currentTeamId);
+        Intent i = new Intent(this, EngineProfiles.migrated(this, slot)
+            ? AgentActivity.class : SlotStore.slotClass(slot));
+        i.putExtra("returnTo", pendingReturnDest);
         i.putExtra("slot", slot);
         i.putExtra("mode", "open-url");
         i.putExtra("openUrl", url);
@@ -2495,9 +3080,16 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
     void openSlot(int slot, String mode, String downloadId) {
         store.markOpened(slot);
+        Phase6.noteInternalNav();
+        pendingReturnDest = V47.dest(currentTab, currentTeamId);
         try { DataDb.get(this).logActivity("slot_open",
             store.name(slot)); } catch (Throwable ignored) { }
-        Intent i = new Intent(this, SlotStore.slotClass(slot));
+        // v47: migrated agents open in the one main-task
+        // AgentActivity (one Recents card); unmigrated keep the
+        // legacy slot process (excluded from Recents).
+        Intent i = new Intent(this, EngineProfiles.migrated(this, slot)
+            ? AgentActivity.class : SlotStore.slotClass(slot));
+        i.putExtra("returnTo", pendingReturnDest);
         i.putExtra("slot", slot);
         if (mode != null) i.putExtra("mode", mode);
         if (downloadId != null) i.putExtra("downloadId", downloadId);
@@ -2524,7 +3116,10 @@ public class MainActivity extends Activity implements TeamPage.Host {
     @Override public void editAgentProfile(int slot) { showProfileEditor(slot); }
 
     @Override public void onTeamDataChanged() {
-        try { buildGrid(); } catch (Throwable ignored) { }
+        homeDirty = true;
+        if ("slots".equals(currentTab)) {
+            try { buildGrid(); } catch (Throwable ignored) { }
+        }
     }
 
     @Override public void teamMenu(String teamId) {
@@ -2543,7 +3138,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
     }
 
     // v10 TeamPage.Host: normal-chat header back + info-sheet actions.
-    @Override public void goBack() { showPage("slots"); }
+    @Override public void goBack() { onBackPressed(); }
 
     @Override public void openTeamEngineSettings() {
         showPage("about");
@@ -2633,7 +3228,8 @@ public class MainActivity extends Activity implements TeamPage.Host {
                     if (boxes.get(i).isChecked()) members.add(slots.get(i));
                 }
                 if (members.isEmpty()) {
-                    TopToast.show(this, "Pick at least one member", false);
+                    // Inline: TopToast hides behind the dialog.
+                    nameInput.setError("Pick at least one member");
                     return;
                 }
                 String id = teamStore.createTeam(name, members);
@@ -2653,20 +3249,24 @@ public class MainActivity extends Activity implements TeamPage.Host {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(20), dp(8), dp(20), 0);
         col.addView(input);
-        Ui.builder(this)
+        AlertDialog renameDlg = Ui.builder(this)
             .setTitle("Rename team")
             .setView(col)
-            .setPositiveButton("Save", (d, w) -> {
+            .setPositiveButton("Save", null)
+            .setNegativeButton("Cancel", null)
+            .create();
+        renameDlg.show();
+        renameDlg.getButton(AlertDialog.BUTTON_POSITIVE)
+            .setOnClickListener(v -> {
                 if (input.getText().toString().trim().isEmpty()) {
-                    TopToast.show(this, "Team name can't be empty", false);
+                    input.setError("Team name can't be empty");
                     return;
                 }
                 teamStore.renameTeam(teamId, input.getText().toString());
+                renameDlg.dismiss();
                 teamPage.refreshAll();
                 buildGrid();
-            })
-            .setNegativeButton("Cancel", null)
-            .show();
+            });
     }
 
     private void editTeamMembersDialog(String teamId) {
@@ -2721,11 +3321,15 @@ public class MainActivity extends Activity implements TeamPage.Host {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.CENTER_HORIZONTAL);
         col.setPadding(dp(22), dp(14), dp(22), dp(22));
-        GradientDrawable sheetBg = new GradientDrawable();
-        sheetBg.setColor(Theme.SURFACE);
-        sheetBg.setCornerRadii(new float[]{
-            dp(24), dp(24), dp(24), dp(24), 0, 0, 0, 0});
-        col.setBackground(sheetBg);
+        if (SakugaUi.on()) {
+            col.setBackground(new SakugaUi.GridDrawable(this));
+        } else {
+            GradientDrawable sheetBg = new GradientDrawable();
+            sheetBg.setColor(Theme.SURFACE);
+            sheetBg.setCornerRadii(new float[]{
+                dp(24), dp(24), dp(24), dp(24), 0, 0, 0, 0});
+            col.setBackground(sheetBg);
+        }
 
         // Drag handle.
         View handle = new View(this);
@@ -2740,6 +3344,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
         // Big avatar preview (animated when a fetched animation exists).
         editorAvatar = new AvatarView(this);
+        editorAvatar.setAnimatedEnabled(true); // primary preview
         editorAvatar.setAgent(store.avatarBitmap(slot), store.name(slot), slot,
             store.color(slot), isRecent(slot));
         editorAvatar.setLayoutParams(new LinearLayout.LayoutParams(dp(104), dp(104)));
@@ -2779,14 +3384,14 @@ public class MainActivity extends Activity implements TeamPage.Host {
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT));
         final int[] pickedColor = {Math.floorMod(store.colorIndex(slot),
-            SlotStore.PALETTE.length)};
+            SlotStore.palette().length)};
         List<TextView> shadeViews = new ArrayList<>();
-        for (int i = 0; i < SlotStore.PALETTE.length; i++) {
+        for (int i = 0; i < SlotStore.palette().length; i++) {
             final int idx = i;
             TextView dot = new TextView(this);
             dot.setGravity(Gravity.CENTER);
             dot.setContentDescription(SlotStore.PALETTE_NAMES[i]);
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(40), dp(40));
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(48), dp(48));
             dlp.setMargins(dp(4), 0, dp(4), 0);
             dot.setLayoutParams(dlp);
             dot.setOnClickListener(v -> {
@@ -2794,7 +3399,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
                 styleShades(shadeViews, pickedColor[0]);
                 editorAvatar.setAgent(store.avatarBitmap(slot),
                     nameInput.getText().toString(), slot,
-                    SlotStore.PALETTE[idx], isRecent(slot));
+                    SlotStore.palette()[idx], isRecent(slot));
             });
             shadeViews.add(dot);
             shades.addView(dot);
@@ -2878,15 +3483,15 @@ public class MainActivity extends Activity implements TeamPage.Host {
         for (int i = 0; i < dots.size(); i++) {
             GradientDrawable bg = new GradientDrawable();
             bg.setShape(GradientDrawable.OVAL);
-            bg.setColor(SlotStore.PALETTE[i]);
+            bg.setColor(SlotStore.palette()[i]);
             bg.setStroke(dp(i == picked ? 3 : 1),
                 i == picked ? Theme.TEXT : Theme.BORDER);
             dots.get(i).setBackground(ripple(bg));
             dots.get(i).setText(i == picked ? "✓" : "");
-            double lum = 0.299 * Color.red(SlotStore.PALETTE[i])
-                + 0.587 * Color.green(SlotStore.PALETTE[i])
-                + 0.114 * Color.blue(SlotStore.PALETTE[i]);
-            dots.get(i).setTextColor(lum > 170 ? Color.rgb(11, 11, 16) : Theme.TEXT);
+            double lum = 0.299 * Color.red(SlotStore.palette()[i])
+                + 0.587 * Color.green(SlotStore.palette()[i])
+                + 0.114 * Color.blue(SlotStore.palette()[i]);
+            dots.get(i).setTextColor(lum > 150 ? Color.rgb(11, 11, 16) : Color.WHITE);
         }
     }
 
@@ -2898,12 +3503,22 @@ public class MainActivity extends Activity implements TeamPage.Host {
         input.setTextColor(Theme.TEXT);
         input.setHintTextColor(MUTED);
         input.setTextSize(16);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(14));
-        bg.setColor(Theme.INPUT);
-        bg.setStroke(dp(1), Theme.BORDER);
-        input.setBackground(bg);
-        input.setPadding(dp(16), dp(13), dp(16), dp(13));
+        if (SakugaUi.on()) {
+            final SakugaUi.PanelDrawable bg =
+                SakugaUi.panel(this, Theme.SAKUGA_CARD);
+            input.setBackground(bg);
+            input.setPadding(dp(16), dp(13), dp(21), dp(18));
+            input.setOnFocusChangeListener((v, hasFocus) ->
+                bg.setBorderColor(hasFocus
+                    ? Theme.SAKUGA_OCEAN : Theme.SAKUGA_INK));
+        } else {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(14));
+            bg.setColor(Theme.INPUT);
+            bg.setStroke(dp(1), Theme.BORDER);
+            input.setBackground(bg);
+            input.setPadding(dp(16), dp(13), dp(16), dp(13));
+        }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -2918,14 +3533,25 @@ public class MainActivity extends Activity implements TeamPage.Host {
         b.setText(label);
         b.setAllCaps(false);
         b.setTextSize(15);
-        b.setTextColor(Theme.TEXT);
+        b.setTextColor(primary ? Theme.ON_ACCENT : Theme.TEXT);
         if (primary) b.setTypeface(Typeface.DEFAULT_BOLD);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(14));
-        bg.setColor(primary ? Theme.ACCENT : Theme.CARD);
-        if (!primary) bg.setStroke(dp(1), Theme.BORDER);
-        b.setBackground(ripple(bg));
-        b.setPadding(dp(16), dp(12), dp(16), dp(12));
+        b.setMinHeight(dp(48));
+        if (SakugaUi.on()) {
+            b.setBackground(SakugaUi.buttonPanel(this, primary
+                ? Theme.SAKUGA_OCEAN_TEXT_BG : Theme.SAKUGA_CARD));
+            b.setPadding(dp(16), dp(12), dp(21), dp(17));
+            if (primary && label.toLowerCase(Locale.ROOT)
+                    .startsWith("save"))
+                SakugaUi.attachPrimary(b, "\u30ab\u30c1\u30c3");
+            else SakugaUi.attachPressOnly(b);
+        } else {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(14));
+            bg.setColor(primary ? Theme.ACCENT : Theme.CARD);
+            if (!primary) bg.setStroke(dp(1), Theme.BORDER);
+            b.setBackground(ripple(bg));
+            b.setPadding(dp(16), dp(12), dp(16), dp(12));
+        }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -3043,7 +3669,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             View swatch = new View(this);
             GradientDrawable bg = new GradientDrawable();
             bg.setShape(GradientDrawable.OVAL);
-            bg.setColor(SlotStore.PALETTE[i]);
+            bg.setColor(SlotStore.palette()[i]);
             bg.setStroke(dp(1), Theme.BORDER);
             swatch.setBackground(bg);
             LinearLayout.LayoutParams lp =
@@ -3051,7 +3677,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             swatch.setLayoutParams(lp);
             items.add(new Ui.MenuItem(0, SlotStore.PALETTE_NAMES[i],
                 idx == Math.floorMod(store.colorIndex(slot),
-                    SlotStore.PALETTE.length) ? "Current shade" : null,
+                    SlotStore.palette().length) ? "Current shade" : null,
                 false, swatch, () -> {
                     store.setColorIndex(slot, idx);
                     buildGrid();
@@ -3105,7 +3731,8 @@ public class MainActivity extends Activity implements TeamPage.Host {
             mask = new android.graphics.drawable.ColorDrawable(Color.WHITE);
         }
         return new RippleDrawable(
-            ColorStateList.valueOf(Color.argb(28, 255, 255, 255)), bg, mask);
+            ColorStateList.valueOf(
+                (Theme.ACCENT_LIGHT & 0x00FFFFFF) | 0x40000000), bg, mask);
     }
 
     // ---------- v18 weekly usage: toggle, profile section, chart ----------
@@ -3117,22 +3744,31 @@ public class MainActivity extends Activity implements TeamPage.Host {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
         wrap.setPadding(dp(16), dp(12), dp(16), dp(12));
+        sakugaSettingsPanel(wrap);
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
         FrameLayout iconView = new FrameLayout(this);
         ImageView iconImg = Icons.view(this, R.drawable.ic_users,
-            Theme.ACCENT_LIGHT, 20);
+            SakugaUi.on() ? Theme.SAKUGA_INK
+                : Theme.ACCENT_LIGHT, 20);
         FrameLayout.LayoutParams iilp =
             new FrameLayout.LayoutParams(dp(20), dp(20));
         iilp.gravity = Gravity.CENTER;
         iconImg.setLayoutParams(iilp);
         iconView.addView(iconImg);
-        GradientDrawable ibg = new GradientDrawable();
-        ibg.setShape(GradientDrawable.OVAL);
-        ibg.setColor(Theme.CARD);
-        ibg.setStroke(dp(1), Theme.BORDER);
-        iconView.setBackground(ibg);
+        if (SakugaUi.on()) {
+            SakugaUi.PanelDrawable ibg = new SakugaUi.PanelDrawable(
+                this, Theme.SAKUGA_RAIL, 8f, false);
+            ibg.setShadowDp(0f);
+            iconView.setBackground(ibg);
+        } else {
+            GradientDrawable ibg = new GradientDrawable();
+            ibg.setShape(GradientDrawable.OVAL);
+            ibg.setColor(Theme.CARD);
+            ibg.setStroke(dp(1), Theme.BORDER);
+            iconView.setBackground(ibg);
+        }
         iconView.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(40)));
         head.addView(iconView);
         LinearLayout texts = new LinearLayout(this);
@@ -3355,17 +3991,27 @@ public class MainActivity extends Activity implements TeamPage.Host {
         row.setPadding(dp(16), dp(12), dp(16), dp(12));
         row.setClickable(true);
         row.setBackground(ripple(null));
+        sakugaSettingsPanel(row);
         FrameLayout iconView = new FrameLayout(this);
-        ImageView iconImg = Icons.view(this, R.drawable.ic_zap, Theme.ACCENT_LIGHT, 20);
+        ImageView iconImg = Icons.view(this, R.drawable.ic_zap,
+            SakugaUi.on() ? Theme.SAKUGA_INK
+                : Theme.ACCENT_LIGHT, 20);
         FrameLayout.LayoutParams iilp = new FrameLayout.LayoutParams(dp(20), dp(20));
         iilp.gravity = Gravity.CENTER;
         iconImg.setLayoutParams(iilp);
         iconView.addView(iconImg);
-        GradientDrawable ibg = new GradientDrawable();
-        ibg.setShape(GradientDrawable.OVAL);
-        ibg.setColor(Theme.CARD);
-        ibg.setStroke(dp(1), Theme.BORDER);
-        iconView.setBackground(ibg);
+        if (SakugaUi.on()) {
+            SakugaUi.PanelDrawable ibg = new SakugaUi.PanelDrawable(
+                this, Theme.SAKUGA_RAIL, 8f, false);
+            ibg.setShadowDp(0f);
+            iconView.setBackground(ibg);
+        } else {
+            GradientDrawable ibg = new GradientDrawable();
+            ibg.setShape(GradientDrawable.OVAL);
+            ibg.setColor(Theme.CARD);
+            ibg.setStroke(dp(1), Theme.BORDER);
+            iconView.setBackground(ibg);
+        }
         iconView.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(40)));
         row.addView(iconView);
         LinearLayout texts = new LinearLayout(this);
@@ -3379,7 +4025,12 @@ public class MainActivity extends Activity implements TeamPage.Host {
         titleView.setTextSize(16);
         texts.addView(titleView);
         TextView detailView = new TextView(this);
-        detailView.setText("Blue ring + % on each rail avatar, scraped "
+        detailView.setText(SakugaUi.on()
+            ? "Coral % badge under each rail avatar, learned from "
+                + "the Muse page when usage is visible. Unknown "
+                + "shows no badge, never a made-up number. "
+                + "Long-press an agent for the 7-day chart."
+            : "Blue ring + % on each rail avatar, scraped "
             + "from the Muse page when a slot opens. Unknown shows --%, "
             + "never a made-up number. Long-press an agent for the "
             + "7-day chart.");
@@ -3390,11 +4041,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
         row.addView(texts);
         usageToggle = new android.widget.Switch(this);
         usageToggle.setChecked(UsageStore.showRings(this));
-        usageToggle.setThumbTintList(ColorStateList.valueOf(Color.WHITE));
-        usageToggle.setTrackTintList(new ColorStateList(
-            new int[][]{new int[]{android.R.attr.state_checked},
-                new int[]{-android.R.attr.state_checked}},
-            new int[]{Theme.ACCENT, Theme.BORDER}));
+        Ui.styleSwitch(usageToggle);
         usageToggle.setContentDescription("Show weekly usage rings");
         usageToggle.setOnCheckedChangeListener((button, checked) -> {
             if (usageToggleSyncing) return;
@@ -3410,6 +4057,59 @@ public class MainActivity extends Activity implements TeamPage.Host {
         return row;
     }
 
+
+    /** v55: manual usage refresh = SILENT capture. No agent
+     *  screen opens, no overlay, no drawer hijack: a separate
+     *  hidden profile page behind home taps menu -> Settings
+     *  -> Weekly limit, closes, parks. User keeps working.
+     *  Small checking toast, then result toast, or failure
+     *  dialog (Retry silently / Open agent & capture manually
+     *  / Later). Manual capture is fallback only, recommended
+     *  after repeated silent failures. Stale checks are fully
+     *  silent (badge update only). */
+    void refreshUsageTerminal(int slot) {
+        Diagnostics.log("usage manual slot" + slot
+            + " route=silent");
+        TopToast.show(this, "Checking " + store.name(slot)
+            + " weekly usage silently…", false);
+        SilentUsage.refreshManual(this, slot, true,
+            store.name(slot), store.nameIsManual(slot),
+            (s2, ok, percent, reset, code, streak) -> {
+                if (isFinishing() || isDestroyed()) return;
+                homeDirty = true;
+                if ("slots".equals(currentTab)) buildGrid();
+                else buildRailAgents();
+                if (ok) {
+                    TopToast.show(this, V53.plainUsageSuccess(
+                        store.name(s2), percent, reset), true);
+                } else {
+                    String msg = V55.plainAutoFailure(
+                        store.name(s2), code);
+                    if ("not-migrated".equals(code))
+                        msg = store.name(s2) + " is not migrated "
+                            + "to the team engine yet, so silent "
+                            + "capture cannot read its login. "
+                            + "Open the agent and capture "
+                            + "manually, or migrate it in "
+                            + "Settings \u2192 Team engine.";
+                    else if (V55.manualFallbackOffered(streak))
+                        msg += "\n\nSilent check has failed "
+                            + streak + " times — manual capture "
+                            + "is recommended this time.";
+                    Ui.builder(this)
+                        .setTitle("Weekly usage not updated")
+                        .setMessage(msg)
+                        .setPositiveButton("Retry silently",
+                            (d, w) -> refreshUsageTerminal(s2))
+                        .setNeutralButton(
+                            "Open agent & capture manually",
+                            (d, w) -> openSlot(s2, "usage-guided"))
+                        .setNegativeButton("Later", null)
+                        .show();
+                }
+            });
+    }
+
     /** Long-press profile sheet usage section: big ring, used/remaining,
      *  reset, 7-day snapshot chart, updated-ago, Refresh. */
     private View buildUsageSection(int slot,
@@ -3417,12 +4117,18 @@ public class MainActivity extends Activity implements TeamPage.Host {
         UsageStore.Entry e = UsageStore.get(this, slot);
         LinearLayout section = new LinearLayout(this);
         section.setOrientation(LinearLayout.VERTICAL);
-        section.setPadding(dp(14), dp(12), dp(14), dp(12));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(16));
-        bg.setColor(Theme.CARD);
-        bg.setStroke(dp(1), Theme.BORDER);
-        section.setBackground(bg);
+        section.setPadding(dp(14), dp(12),
+            dp(SakugaUi.on() ? 19 : 14),
+            dp(SakugaUi.on() ? 17 : 12));
+        if (SakugaUi.on()) {
+            section.setBackground(SakugaUi.panelCard(this));
+        } else {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(16));
+            bg.setColor(Theme.CARD);
+            bg.setStroke(dp(1), Theme.BORDER);
+            section.setBackground(bg);
+        }
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -3454,12 +4160,16 @@ public class MainActivity extends Activity implements TeamPage.Host {
         stats.addView(usageStatLine("Remaining", e.remainingLabel()));
         stats.addView(usageStatLine("Resets",
             e.reset.isEmpty() ? "unknown" : e.reset));
-        String updated = e.updated > 0
-            ? "updated " + DateUtils.getRelativeTimeSpanString(e.updated,
-                System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
-            : (e.lastAttempt > 0
-                ? "not found on page yet — see Diagnostics"
-                : "not checked yet — open the slot or tap Refresh");
+        boolean migrated = EngineProfiles.canRunHeadlessSlot(this, slot);
+        String updated = V47.usageAgeLabel(e.percent, e.updated,
+                System.currentTimeMillis(),
+                SilentUsage.isUpdating(slot),
+                SilentUsage.lastFailed(slot))
+            + (e.source.isEmpty() ? "" : " · " + e.source)
+            + (migrated
+                ? " · checked silently in the background"
+                : " · legacy slot (manual capture)")
+            + " · screen never changes";
         TextView upd = new TextView(this);
         upd.setText(updated);
         upd.setTextColor(MUTED);
@@ -3471,12 +4181,11 @@ public class MainActivity extends Activity implements TeamPage.Host {
 
         section.addView(buildUsageChart(e));
 
-        Button refresh = editorButton("Refresh usage (opens slot)",
+        Button refresh = editorButton(
+            "Refresh usage (silent)",
             false, v -> {
                 dialog.dismiss();
-                TopToast.show(this, "Opening " + store.name(slot)
-                    + " to read weekly usage…", false);
-                openSlot(slot, "usage");
+                refreshUsageTerminal(slot);
             });
         section.addView(refresh);
         return section;
@@ -3530,7 +4239,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             TextView val = new TextView(this);
             val.setText(p >= 0 ? p + "%" : "--");
             val.setTextColor(p >= 0 ? Theme.TEXT : MUTED);
-            val.setTextSize(10);
+            val.setTextSize(12);
             val.setGravity(Gravity.CENTER);
             col.addView(val);
 
@@ -3538,7 +4247,10 @@ public class MainActivity extends Activity implements TeamPage.Host {
             GradientDrawable bbg = new GradientDrawable();
             bbg.setCornerRadius(dp(4));
             if (p >= 0) {
-                bbg.setColor(Theme.ACCENT);
+                bbg.setColor(SakugaUi.on()
+                    ? Theme.SAKUGA_OCEAN : Theme.ACCENT);
+                if (SakugaUi.on()) bbg.setStroke(dp(1),
+                    Theme.SAKUGA_INK);
             } else {
                 bbg.setColor(Color.TRANSPARENT);
                 bbg.setStroke(dp(1), Theme.BORDER);
@@ -3557,7 +4269,7 @@ public class MainActivity extends Activity implements TeamPage.Host {
             dow.setText(new SimpleDateFormat("EEE", Locale.getDefault())
                 .format(new Date(ts)));
             dow.setTextColor(MUTED);
-            dow.setTextSize(10);
+            dow.setTextSize(SakugaUi.on() ? 12 : 10);
             dow.setGravity(Gravity.CENTER);
             col.addView(dow);
             bars.addView(col);

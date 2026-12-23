@@ -15,17 +15,45 @@ import java.io.File;
  *  the auto-grabbed pic, main process writes the gallery-picked pic. */
 public class SlotStore {
     public static final int SLOT_COUNT = 6;
-    // Logo palette only: blue / white / gray shades. No rainbow slot colors.
-    public static final int[] PALETTE = {
-        Theme.ACCENT,                          // znode blue (logo node dot)
-        Theme.ACCENT_LIGHT,                    // light blue
-        Color.rgb(27, 38, 184),                // deep blue
-        Color.rgb(245, 245, 247),              // white
-        Color.rgb(167, 167, 179),              // silver gray
-        Color.rgb(90, 90, 110),                // slate gray
-    };
+    // Blue / gray shades only, no rainbow. Theme-aware (v46):
+    // the old white/silver shades vanished on the Nord light
+    // background, and static capture went stale after a theme
+    // change in the same process.
+    public static int[] palette() {
+        if (Theme.SAKUGA_ON) {
+            // Ocean/coral/ink family; no white/silver (would
+            // vanish on soda paper). Initial-letter contrast is
+            // picked per luminance in AvatarView.
+            return new int[]{
+                Theme.SAKUGA_OCEAN,
+                Theme.SAKUGA_OCEAN_TEXT_BG,
+                Theme.SAKUGA_CORAL,
+                Theme.SAKUGA_MUTED,
+                0xFF38BDF8, // sky
+                Theme.SAKUGA_INK,
+            };
+        }
+        if (Theme.NORD_ON) {
+            return new int[]{
+                0xFF4C6A92, // nord blue
+                0xFF5E81AC, // nord9
+                0xFF3B5B7E, // deep nord blue
+                0xFF4C566A, // nord3 slate
+                0xFF6B7A90, // silver slate
+                0xFF2E3440, // nord0
+            };
+        }
+        return new int[]{
+            Theme.ACCENT,       // znode blue (logo node dot)
+            Theme.ACCENT_LIGHT, // light blue
+            0xFF1B26B8,         // deep blue
+            0xFFF5F5F7,         // white
+            0xFFA7A7B3,         // silver gray
+            0xFF5A5A6E,         // slate gray
+        };
+    }
     public static final String[] PALETTE_NAMES =
-        {"Znode Blue", "Light Blue", "Deep Blue", "White", "Silver", "Slate"};
+        {"Znode Blue", "Light Blue", "Deep Blue", "Slate", "Silver", "Dark Slate"};
 
     private final Context ctx;
     private final SharedPreferences prefs;
@@ -75,12 +103,30 @@ public class SlotStore {
         return new File(d, "slot" + slot + ".json");
     }
 
+    // v47 identity cache keyed by file mtime+length: name() is
+    // called per row/rail/chip on every rebuild.
+    private static final java.util.Map<Integer, String[]> NAME_CACHE =
+        new java.util.HashMap<>();
     public String fetchedName(int slot) {
         try {
-            String text = TeamStore.readFile(identityFile(slot));
+            File f = identityFile(slot);
+            String key = f.lastModified() + "|" + f.length();
+            synchronized (NAME_CACHE) {
+                String[] hit = NAME_CACHE.get(slot);
+                if (hit != null && key.equals(hit[0]))
+                    return hit[1].isEmpty() ? null : hit[1];
+            }
+            String text = TeamStore.readFile(f);
             if (text == null) return null;
-            String n = new org.json.JSONObject(text).optString("name", "").trim();
-            return isPlausibleAgentName(n, slot) ? n : null;
+            String n = text == null ? ""
+                : new org.json.JSONObject(text).optString("name", "").trim();
+            String out = isPlausibleAgentName(n, slot) ? n : null;
+            synchronized (NAME_CACHE) {
+                NAME_CACHE.put(slot, new String[]{
+                    f.lastModified() + "|" + f.length(),
+                    out == null ? "" : out});
+            }
+            return out;
         } catch (Throwable e) {
             return null;
         }
@@ -156,7 +202,8 @@ public class SlotStore {
     }
 
     public int color(int slot) {
-        return PALETTE[Math.floorMod(colorIndex(slot), PALETTE.length)];
+        int[] palette = palette();
+        return palette[Math.floorMod(colorIndex(slot), palette.length)];
     }
 
     /** v27: clear manual override, back to fetched name. */
@@ -244,7 +291,8 @@ public class SlotStore {
             String host = u.getHost();
             if (host == null || !(host.equals("muse.ai")
                     || host.endsWith(".muse.ai"))) return false;
-            String path = u.getPath() == null ? "" : u.getPath().toLowerCase();
+            String path = u.getPath() == null ? ""
+                : u.getPath().toLowerCase(java.util.Locale.ROOT);
             if (path.contains("login") || path.contains("signin")
                     || path.contains("sign-in") || path.contains("auth")
                     || path.contains("oauth") || path.contains("callback"))

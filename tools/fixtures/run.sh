@@ -53,6 +53,8 @@ javac -encoding UTF-8 -classpath "$ROOT/tools/fixtures/deps/json-20240303.jar:$A
   "$SRC/Slot4Activity.java" "$SRC/Slot5Activity.java" \
   "$SRC/Slot6Activity.java" "$SRC/BaseSlotActivity.java" \
   "$SRC/AvatarView.java" "$SRC/DownloadBubble.java" \
+  "$SRC/TapCapture.java" "$SRC/V53.java" "$SRC/V54.java" "$SRC/V55.java" "$SRC/V56.java" "$SRC/V58.java" "$SRC/MuseWebEngine.java" "$SRC/SilentUsage.java" "$SRC/SakugaUi.java" "$SRC/NavigationStack.java" "$SRC/IdentityCapture.java" "$SRC/TeamJobCoordinator.java" "$SRC/BridgeHookBuilders.java" "$SRC/DownloadsFacade.java" "$SRC/WebViewFactory.java" "$SRC/V47.java" "$SRC/V49.java" "$SRC/V50.java" "$SRC/DownloadPolicy.java" "$SRC/WarmAgentCache.java" "$SRC/UsageNav.java" "$SRC/UsageCoordinator.java" \
+  "$SRC/AgentActivity.java" \
   "${R_SRC[@]}" \
   stubs/com/shafayat/javrimulti/MainActivity.java \
   FixtureTest.java

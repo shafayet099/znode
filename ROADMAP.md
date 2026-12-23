@@ -17,7 +17,7 @@ Status is honest: built does not always mean phone-proven. See
 - Developer mode + one-tap in-app self-test — **8/8 at v40, 13/13 at
   v43, 16/16 at v44, on a real phone, 2026-12-23**
 - Gradle build (v41, no behaviour change) with the manual script kept
-  as fallback; 160-case JVM fixture suite at v45
+  as fallback; JVM fixture suite since grown to 234 cases at v58
 - Data layer (v42): SQLite mirror, global search, Monitor,
   export/import backup (never logins)
 - Team power (v43): roles/manager, Broadcast, shared files, task
@@ -26,15 +26,17 @@ Status is honest: built does not always mean phone-proven. See
   hours, login health/storage, themes, Bangla core labels, onboarding
 
 ## Built, still being proven on real phones
-- v45 release hardening — same 16-step self-test as v44 (16/16 there);
-  v45 phone run still to confirm, fixtures 160/160 and lint 0 errors
-  in the meantime
+- v58 UI publish polish — 39-step self-test, fixtures 234/234;
+  v58 phone run still to confirm (see RELEASE-v58.md)
+- Silent usage capture (v55-v57) — manual capture phone-proven;
+  silent capture succeeded once and failed other times, with a
+  plain manual fallback; still being proven
 - Headless team reliability across more devices / WebView versions
 - 7-day usage chart over longer use
 - Audit/hardening fixes on more devices
 
 ## Planned
-- Keep publishing signed APKs as GitHub Releases (v45.0 next)
+- Keep publishing signed APKs as GitHub Releases (v58.0 next)
 - Retire the legacy `:slot` processes after proven migration on more
   agents/phones (kept as fallback for now)
 - More team-chat polish: reactions, pinned tasks, routing rules

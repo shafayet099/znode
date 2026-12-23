@@ -40,6 +40,12 @@ public final class TopToast {
 
     private static void showNow(Activity act, CharSequence msg,
                                 boolean longDuration) {
+        // v55 sweep: posted toast must not land on a dead
+        // activity (static pill would retain it).
+        if (act == null || act.isFinishing() || act.isDestroyed()) {
+            current = null;
+            return;
+        }
         try {
             View decor = act.getWindow() == null ? null
                 : act.getWindow().getDecorView();
@@ -71,13 +77,20 @@ public final class TopToast {
                     - dpF.applyAsInt(72)));
             pill.setEllipsize(android.text.TextUtils.TruncateAt.END);
             pill.setLineSpacing(0, 1.15f);
-            pill.setPadding(dpF.applyAsInt(18), dpF.applyAsInt(10), dpF.applyAsInt(18), dpF.applyAsInt(10));
-            GradientDrawable bg = new GradientDrawable();
-            bg.setCornerRadius(999f);
-            bg.setColor((Theme.CARD_TOP & 0x00FFFFFF) | 0xF2000000);
-            bg.setStroke(Math.max(1, dpF.applyAsInt(1)), Theme.BORDER);
-            pill.setBackground(bg);
-            pill.setElevation(dpF.applyAsInt(12));
+            if (SakugaUi.on()) {
+                pill.setPadding(dpF.applyAsInt(18), dpF.applyAsInt(10),
+                    dpF.applyAsInt(23), dpF.applyAsInt(15));
+                pill.setBackground(SakugaUi.panelCard(act));
+                pill.setElevation(0);
+            } else {
+                pill.setPadding(dpF.applyAsInt(18), dpF.applyAsInt(10), dpF.applyAsInt(18), dpF.applyAsInt(10));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setCornerRadius(999f);
+                bg.setColor((Theme.CARD_TOP & 0x00FFFFFF) | 0xF2000000);
+                bg.setStroke(Math.max(1, dpF.applyAsInt(1)), Theme.BORDER);
+                pill.setBackground(bg);
+                pill.setElevation(dpF.applyAsInt(12));
+            }
             pill.setTranslationZ(dpF.applyAsInt(12));
 
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
@@ -95,7 +108,8 @@ public final class TopToast {
             pill.announceForAccessibility(msg);
             current = pill;
 
-            final boolean reduced = Theme.reducedMotion(act);
+            final boolean reduced = Theme.reducedMotion(act)
+                || Phase6.reduceEffects(act);
             if (reduced) {
                 pill.setAlpha(1f);
             } else {
@@ -118,6 +132,12 @@ public final class TopToast {
                     }).start();
             };
             HANDLER.postDelayed(hideTask, longDuration ? 3600 : 2200);
+            // Detached pill animation may never end; never retain
+            // a dead activity in the static field.
+            HANDLER.postDelayed(() -> {
+                if (current == pill && pill.getParent() == null)
+                    current = null;
+            }, (longDuration ? 3600 : 2200) + 600);
         } catch (Throwable ignored) { }
     }
 }

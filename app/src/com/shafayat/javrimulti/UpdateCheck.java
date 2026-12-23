@@ -724,7 +724,8 @@ public final class UpdateCheck {
                 // getPackageArchiveInfo needs a real file path, so
                 // stage the MediaStore copy in cache (bounded,
                 // hashed while copying, deleted afterwards).
-                tmp = new File(ctx.getCacheDir(), "update-verify.apk");
+                tmp = new File(ctx.getCacheDir(), "update-verify-"
+                    + System.nanoTime() + ".apk"); // v51 unique: double-tap race
                 try (InputStream in = ctx.getContentResolver()
                         .openInputStream(uri)) {
                     if (in == null) throw new IOException("no stream");
@@ -745,7 +746,9 @@ public final class UpdateCheck {
                 // Not a readable APK at all. If the caller expected
                 // a znode update, refuse; otherwise let Android
                 // show its own error for other files as before.
-                v.isZnode = rel != null;
+                // v51: SHA expectation alone also means update.
+                v.isZnode = rel != null || (expectedSha256 != null
+                    && !expectedSha256.isEmpty());
                 return refuse(v, v.isZnode, "unreadable",
                     "This file is not a readable APK, so it will "
                     + "not be installed.");
@@ -818,7 +821,8 @@ public final class UpdateCheck {
             return v;
         } catch (Throwable t) {
             Diagnostics.log("update-verify failed code=exception");
-            return refuse(v, rel != null, "exception",
+            return refuse(v, rel != null || (expectedSha256 != null
+                && !expectedSha256.isEmpty()), "exception",
                 "The downloaded APK could not be verified, so it "
                 + "will not be installed.");
         } finally {

@@ -9,4 +9,6 @@ public class MainActivity extends android.app.Activity {
             android.graphics.drawable.GradientDrawable bg) {
         return null;
     }
+    long lastNavMs() { return -1; }
+    String navStackEncoded() { return "slots"; }
 }

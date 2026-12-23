@@ -11,8 +11,8 @@ lets those agents **work together in team group chats** inside one app.
 > web app: every slot is a WebView with its own data directory, so cookies and
 > logins never mix. There is no znode server and no znode account.
 
-Current version: **45.0** (versionCode 45) · minSdk 28 · targetSdk 34 ·
-pure Java, Gradle build (manual script fallback), ~408 KB APK ·
+Current version: **58.0** (versionCode 58) · minSdk 28 · targetSdk 34 ·
+pure Java, Gradle build (manual script fallback), ~537 KB APK ·
 **all features free, no plans, no paywall**
 
 ## Features
@@ -111,6 +111,31 @@ pure Java, Gradle build (manual script fallback), ~408 KB APK ·
   plainly (Android will not downgrade in place — export a backup,
   uninstall, install the old APK, import, sign in again). See
   [RELEASE-v45.md](RELEASE-v45.md).
+- **v46-v58 (2026-12-23)** — English only (language setting and
+  Bangla UI strings removed; agent names in any language still
+  work) and Dark / Nord / Sakuga Ocean Soda / System themes with
+  fixture-tested >=4.5:1 text contrast. Migrated agents now open
+  in one profile-first agent surface (one Recents card) with
+  warm in-place switching and preloading, a navigation stack
+  that returns you where you came from, and keep-warm recovery.
+  Downloads got a reliability sweep: every tap shows feedback
+  immediately (toast + bubble), profile-cookie https/blob
+  downloads, tap capture for file cards, and plain failure
+  dialogs instead of silence. Weekly-usage refresh always ends
+  with a result (success toast or failure dialog, never
+  silence), and v55-v57 added **silent usage capture** — a
+  hidden profile page reads the Weekly limit without opening
+  the agent or touching your screen — plus a Muse web
+  interaction engine that posts generic question / approval /
+  reply-finished notifications (never auto-approves or answers).
+  v58 fixes the rail usage badge wrapping over/cropping the
+  profile picture in all themes. In-app self-test grew from 16
+  to 39 steps; JVM fixtures from 160 to 234. **Honest caveat:
+  v58 itself is not phone-proven yet, and silent usage capture
+  is still being proven on a real phone** (manual capture
+  works; silent capture succeeded once in v56-v57 testing and
+  failed other times, with a manual fallback offered). See
+  [RELEASE-v58.md](RELEASE-v58.md).
 - **Polished UI (v32)** — the "+" button opens a rounded **New** sheet
   (**Add agent** / **Make team** with icon tiles); Settings groups controls
   first and tucks all manuals into one **Guides** folder; dialogs and menus
@@ -134,8 +159,8 @@ Google sign-in is blocked inside embedded WebViews
 
 ## Install
 
-**APK:** download the signed APK (`znode-v45.apk`, SHA-256 in
-[RELEASE-v45.md](RELEASE-v45.md)) from the
+**APK:** download the signed APK (`znode-v58.apk`, SHA-256 in
+[RELEASE-v58.md](RELEASE-v58.md)) from the
 [latest GitHub Release](https://github.com/shafayet099/znode/releases/latest),
 or build it yourself (below) — it takes one script. Sign in to each slot
 with **email + code** (Google sign-in is blocked in WebViews). Updates
@@ -163,7 +188,7 @@ export ANDROID_HOME=/path/to/android-sdk  # or sdk.dir in local.properties
 export ZNODE_STORE_PASSWORD='your-keystore-password'
 export ZNODE_KEY_PASSWORD='your-key-password'
 ./gradlew :app:packageReleaseApk
-# -> ./znode-v45.apk
+# -> ./znode-v58.apk
 ```
 
 Signing uses `javrimulti.keystore` (alias `javrimulti`) in the repo
@@ -173,9 +198,12 @@ updates must be signed with the same key or Android will refuse to
 install them over the old app. Passwords come from the environment
 only, never from files in this repo.
 
-Tests: `./gradlew :app:fixtureTest` runs the 160-case JVM fixture
-suite in `tools/fixtures/`; `./gradlew :app:lintRelease` runs lint
-(0 errors, 181 warnings at v45). The manual fallback is
+Tests: `./gradlew :app:fixtureTest` runs the 234-case JVM fixture
+suite in `tools/fixtures/` (234/234 at v58). `./gradlew
+:app:lintRelease` runs lint (0 errors at v49, the last version
+lint was run for; v50-v58 were built with the manual pipeline
+because no Gradle distribution was available in that build
+environment, so no v58 lint result is claimed). The manual fallback is
 `cd app && ZNODE_KS_PASS=... ./build.sh` (see GRADLE-BUILD.md); it
 decodes `app/assets-base64/` into `app/res/` and `app/deps/` itself.
 
@@ -184,9 +212,11 @@ decodes `app/assets-base64/` into `app/res/` and `app/deps/` itself.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — how everything works, what's done,
   what's pending
 - [GRADLE-BUILD.md](GRADLE-BUILD.md) — Gradle/manual builds and signing
+- [RELEASE-v58.md](RELEASE-v58.md) — v58 release notes, v46-v58
+  summary, install-over warning, APK SHA-256, honest caveats
 - [RELEASE-v45.md](RELEASE-v45.md) — v45 tester simulation, rollback
   limits, outsider check, APK SHA-256
-- [tools/fixtures/README.md](tools/fixtures/README.md) — 160-case JVM
+- [tools/fixtures/README.md](tools/fixtures/README.md) — 234-case JVM
   fixture suite
 - [docs/TEAM-CHAT-DESIGN.md](docs/TEAM-CHAT-DESIGN.md) — team-chat design
 - [docs/RESEARCH.md](docs/RESEARCH.md) — original research/options

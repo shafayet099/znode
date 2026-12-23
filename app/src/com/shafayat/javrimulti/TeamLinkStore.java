@@ -275,6 +275,25 @@ public final class TeamLinkStore {
         return cleared[0];
     }
 
+    /** v57: team that owns this exact thread URL for this slot,
+     *  or "" — notification tap routing (exact team session). */
+    public static String teamIdForUrl(Context ctx, int slot,
+                                      String url) {
+        if (ctx == null || url == null || !isSessionUrl(url))
+            return "";
+        JSONObject root = load(ctx);
+        JSONArray a = root == null ? null : root.optJSONArray("links");
+        if (a == null) return "";
+        String want = normalize(url);
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject l = a.optJSONObject(i);
+            if (l != null && l.optInt("slot") == slot
+                    && want.equals(normalize(l.optString("url"))))
+                return l.optString("teamId", "");
+        }
+        return "";
+    }
+
     public static String normalize(String url) {
         if (url == null) return "";
         try {

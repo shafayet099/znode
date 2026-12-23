@@ -105,6 +105,10 @@ public final class HeadlessTeamEngine {
     private String jobId = "";
     private int cap = 2;
     private boolean cancelled = false;
+    // v47 job generation: every start/cancel invalidates callbacks
+    // issued to the previous round, so a stale member can never
+    // complete (or remove) a member of the new round.
+    private long generation = 0;
 
     public HeadlessTeamEngine(Activity act) { this.act = act; }
 
@@ -113,7 +117,11 @@ public final class HeadlessTeamEngine {
 
     public void start(String jobId, List<Task> tasks, boolean relay,
                       Callback cb) {
+        // Team round outranks any headless usage refresh.
+        SilentUsage.cancelQueuedForTeam();
+        UsageCoordinator.cancelForTeam();
         cancelAll("replaced");
+        generation++;
         this.jobId = jobId == null ? "" : jobId;
         this.callback = cb;
         this.cancelled = false;
@@ -133,6 +141,7 @@ public final class HeadlessTeamEngine {
     }
 
     public void cancelAll(String why) {
+        generation++;
         if (active.isEmpty() && queue.isEmpty()) return;
         cancelled = true;
         queue.clear();
@@ -148,7 +157,7 @@ public final class HeadlessTeamEngine {
     private void pump() {
         while (!cancelled && active.size() < cap && !queue.isEmpty()) {
             Task t = queue.pollFirst();
-            Member m = new Member(t);
+            Member m = new Member(t, generation);
             active.put(t.slot, m);
             m.begin();
         }
@@ -156,9 +165,14 @@ public final class HeadlessTeamEngine {
 
     private void memberDone(Member m, String status, String reply,
                             String reason, String url) {
-        if (m.finished) return;
+        if (!V47.generationLive(m.gen, generation,
+                active.get(m.task.slot) == m, m.finished)) {
+            Diagnostics.log("engine stale callback ignored slot"
+                + m.task.slot + " code=stale-generation");
+            return;
+        }
         m.finished = true;
-        active.remove(m.task.slot);
+        active.remove(m.task.slot, m);
         m.destroy();
         Diagnostics.log("engine headless slot" + m.task.slot + " "
             + status + (reason.isEmpty() ? "" : " " + reason)
@@ -176,11 +190,17 @@ public final class HeadlessTeamEngine {
         Callback cb = callback;
         if (cb != null && !cancelled) cb.onPhase(slot, phase);
     }
+    private void phase(Member m, String phase) {
+        if (!V47.generationLive(m.gen, generation,
+                active.get(m.task.slot) == m, m.finished)) return;
+        phase(m.task.slot, phase);
+    }
 
     // ---------------- One member ----------------
 
     private final class Member {
         final Task task;
+        final long gen;
         WebView web;
         boolean finished = false;
         boolean loaded = false;
@@ -206,7 +226,9 @@ public final class HeadlessTeamEngine {
         String lastControls = ""; // inventory codes, counts only
         int drawerRetries = 0;
 
-        Member(Task t) { task = t; linkUrl = t.linkUrl; }
+        Member(Task t, long gen) {
+            task = t; this.gen = gen; linkUrl = t.linkUrl;
+        }
 
         /** Clear the stored link and restart as auto-setup fresh
          *  side chat. Real thread id is saved by the caller from
@@ -231,7 +253,7 @@ public final class HeadlessTeamEngine {
             baseSnap = new ReplyExtractor.Snapshot();
             completion.reset();
             tStart = System.currentTimeMillis();
-            phase(task.slot, "setting-up");
+            phase(this, "setting-up");
             if (web == null) return;
             String url = web.getUrl();
             if (url != null && EngineProfiles.isMuseHttps(url)
@@ -274,7 +296,7 @@ public final class HeadlessTeamEngine {
                 TeamLinkStore.remove(act, task.teamId, task.slot);
                 linkUrl = "";
             }
-            phase(task.slot,
+            phase(this,
                 linkUrl.isEmpty() ? "setting-up" : "opening");
             try {
                 web = makeWebView(task.slot);
@@ -313,7 +335,43 @@ public final class HeadlessTeamEngine {
                 @Override public void onPageFinished(WebView v, String url) {
                     if (finished || loaded) return;
                     loaded = true;
+                    MuseWebEngine.attach(v);
                     ui.postDelayed(() -> step(), 2500);
+                    // v56 opportunistic usage: if this team page
+                    // happens to show a usage progressbar/sheet,
+                    // capture it (never clicks, never navigates).
+                    ui.postDelayed(() -> {
+                        if (finished || web != v) return;
+                        try {
+                            v.evaluateJavascript(UsageNav.VISIBLE_JS,
+                                value -> {
+                                JSONObject o = parseJson(value);
+                                int pct = o.optInt("percent", -1);
+                                if (!V54.visibleAccepted(pct,
+                                        o.optBoolean("inSheet", false),
+                                        o.optBoolean("weeklyContext",
+                                            false), false)) return;
+                                SlotStore st = new SlotStore(act);
+                                if (V55.usageIdentityBlocked(
+                                        EngineProfiles.migrated(act,
+                                            task.slot),
+                                        EngineProfiles
+                                            .mismatchOverridden(act,
+                                                task.slot),
+                                        st.nameIsManual(task.slot),
+                                        st.name(task.slot),
+                                        EngineProfiles.detectedName(
+                                            act, task.slot))) return;
+                                UsageStore.record(act, task.slot, pct,
+                                    o.optString("reset", ""),
+                                    "team-opportunistic");
+                                Diagnostics.log("usage team slot"
+                                    + task.slot + " percent=" + pct
+                                    + " inv " + o.optString(
+                                        "inventory", ""));
+                            });
+                        } catch (Throwable ignored) { }
+                    }, 3500);
                 }
                 @Override public void onReceivedSslError(WebView v,
                         SslErrorHandler h, android.net.http.SslError e) {
@@ -357,6 +415,28 @@ public final class HeadlessTeamEngine {
                         "page took too long to load — nothing was sent", "");
                 }
             }, LOAD_TIMEOUT_MS);
+            // v47 watchdog: deadlines enforced even if every JS
+            // callback is lost (poll chain dead). Never resends.
+            Runnable watchdog = new Runnable() {
+                @Override public void run() {
+                    if (finished || gen != generation) return;
+                    long now = System.currentTimeMillis();
+                    if (!sent && now - tStart > LOAD_TIMEOUT_MS + 30000) {
+                        memberDone(Member.this, "failed", "",
+                            "setup took too long — nothing was sent", "");
+                        return;
+                    }
+                    if (sent && tSent > 0
+                            && now - tSent > REPLY_TIMEOUT_MS + 30000) {
+                        memberDone(Member.this, "failed", "",
+                            "no reply in time — nothing more was sent",
+                            web == null ? "" : web.getUrl());
+                        return;
+                    }
+                    ui.postDelayed(this, 15000);
+                }
+            };
+            ui.postDelayed(watchdog, 15000);
         }
 
         void destroy() {
@@ -375,6 +455,10 @@ public final class HeadlessTeamEngine {
                     "setup took too long — nothing was sent", "");
                 return;
             }
+            MuseWebEngine.poll(web, act, task.slot,
+                EngineProfiles.generation(act, task.slot),
+                new SlotStore(act).name(task.slot),
+                web.getUrl(), "headless");
             eval(POLL_JS, value -> {
                 JSONObject o = parseJson(value);
                 if (o == null) {
@@ -716,7 +800,7 @@ public final class HeadlessTeamEngine {
                     + "send (your draft is safe)", "");
                 return;
             }
-            phase(task.slot, "sending");
+            phase(this, "sending");
             baseline = pageText == null ? "" : pageText;
             baseSnap = snapshotOf(state, baseline);
             Diagnostics.log("engine extract slot" + task.slot
@@ -740,7 +824,7 @@ public final class HeadlessTeamEngine {
                 if ("OK".equals(r)) {
                     sent = true;
                     tSent = System.currentTimeMillis();
-                    phase(task.slot, "waiting");
+                    phase(this, "waiting");
                     ui.postDelayed(this::poll, 2000);
                 } else {
                     memberDone(this, "failed", "",

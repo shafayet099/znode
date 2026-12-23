@@ -63,6 +63,20 @@ import androidx.webkit.WebViewFeature;
  */
 public abstract class BaseSlotActivity extends Activity {
     protected abstract int slotNumber();
+    /** v47: AgentActivity runs a migrated agent in the MAIN task/
+     *  process with its AndroidX profile. Legacy SlotN activities
+     *  return false and keep their own process/task (excluded from
+     *  Recents). Profile mode must never kill the process, clear
+     *  global cookies, or load a shared/default profile. */
+    protected boolean profileMode() { return false; }
+    /** v49: AgentActivity holds the visible slot as mutable state
+     *  for in-place warm switching. Legacy slots ignore this. */
+    protected void setCurrentSlot(int slot) { }
+    private String profileGateError = null;
+    protected String returnTo() {
+        return getIntent() == null ? ""
+            : getIntent().getStringExtra("returnTo");
+    }
 
     @Override protected void attachBaseContext(android.content.Context base) {
         super.attachBaseContext(Phase6.wrap(base));
@@ -75,6 +89,7 @@ public abstract class BaseSlotActivity extends Activity {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private FrameLayout webHolder;
+    private FrameLayout rootOverlay;
     private WebView web;
     private ProgressBar progress;
     private LinearLayout errorPanel;
@@ -90,7 +105,10 @@ public abstract class BaseSlotActivity extends Activity {
     // v37 bridge guard: per-slot-process random token, only ever
     // injected into muse.ai pages (inside the ZnodeBridge shim
     // closure, never on window). See installBridge().
-    private final String bridgeToken =
+    // v49: static per process so the shim already injected in a
+    // parked warm page still matches after another AgentActivity
+    // adopts the WebView. Still closure-only, never on window.
+    private static final String bridgeToken =
         java.util.UUID.randomUUID().toString();
     private boolean bridgeListenerMode = false;
     // v19 blob downloads: entryId -> {blobUrl,name,mime,altUrl}
@@ -102,8 +120,39 @@ public abstract class BaseSlotActivity extends Activity {
     private volatile long pendingRedispatchUntil = 0L;
     private String lastDownloadKey = "";
     private long lastDownloadAt = 0L;
+    // v52 download tap capture: watchdog + fallback ladder.
+    private volatile long lastDownloadStartedAt = 0L;
+    private volatile long pendingTapAt = 0L;
+    private volatile int tapWatchdogGen = 0;
+    private String pendingTapName = "";
+    private String pendingTapHttps = "";
+    private long lastTapToastAt = 0L;
+    private long hookProbeAt = 0L;
     // v20: floating download bubble + last-session restore.
     private DownloadBubble downloadBubble;
+    // v48 agent loading overlay + blank watchdog.
+    private LinearLayout loadingPanel;
+    private TextView loadingText;
+    private boolean agentLoadWatchdogReloaded = false;
+    private boolean agentContentSeen = false;
+    // v49 warm switch: per-slot WebViews kept alive in this
+    // activity (visible + parked-in-activity), LRU order.
+    private final java.util.LinkedHashMap<Integer,
+        WarmAgentCache.Entry> warmWebs =
+        new java.util.LinkedHashMap<>(8, 0.75f, true);
+    private boolean warmAdopted = false;
+    private boolean noParkOnDestroy = false;
+    private Runnable preloadRunnable = null;
+    // v50 keep-warm: poster placeholder, sequential immediate
+    // preload state, switch outcome, renderer recovery budget.
+    private FrameLayout posterPanel;
+    private ImageView posterImage;
+    private TextView posterText;
+    private String switchOutcome = V50.SWITCH_MISS;
+    private int preloadInFlight = 0;
+    private boolean preloadPending = false;
+    private final java.util.Map<Integer, Long>
+        rendererRecoveryAt = new java.util.HashMap<>();
     private String lastSavedRestoreUrl = "";
     private long suppressRestoreSaveUntil = 0L;
     private final Runnable restorePoll = new Runnable() {
@@ -157,10 +206,19 @@ public abstract class BaseSlotActivity extends Activity {
         // ZnodeApp.onCreate(). Calling it here again crashed relaunched
         // slot activities ("WebView already initialized"). Do NOT re-add.
         super.onCreate(savedInstanceState);
+        Phase6.applyTheme(this);
+        Theme.applyWindow(this);
 
         readSlotExtras(getIntent());
         String mode = getIntent().getStringExtra("mode");
-        if ("close".equals(mode)) { closeSlotProcess(); return; }
+        if ("close".equals(mode)) {
+            if (profileMode()) {
+                noParkOnDestroy = true;
+                WarmAgentCache.evict(slotNumber());
+                finish(); return;
+            }
+            closeSlotProcess(); return;
+        }
 
         buildUi();
         createWebView();
@@ -168,16 +226,62 @@ public abstract class BaseSlotActivity extends Activity {
         if ("reset".equals(mode)) { resetSlotData(); return; }
 
         boolean restored = false;
-        if (savedInstanceState != null) {
+        if (savedInstanceState != null && !warmAdopted) {
             try { restored = web.restoreState(savedInstanceState) != null; }
             catch (Exception ignored) { restored = false; }
         }
-        if (!restored) web.loadUrl(restoreUrl());
+        switchOutcome = V50.switchOutcome(warmAdopted,
+            agentContentSeen);
+        if (profileMode()) WarmAgentCache.noteSwitch(switchOutcome);
+        if (profileGateError != null) showProfileGate();
+        else if (warmAdopted && agentContentSeen) {
+            // Parked page already proven — show it instantly,
+            // no reload, no loading screen, no poster.
+            hideAgentLoading();
+            hidePoster();
+            try { web.onResume(); } catch (Throwable ignored) { }
+            injectBridgeShim();
+            injectDownloadHook();
+            scheduleUsageScrape(2500, false);
+            handler.postDelayed(() -> grabIdentityFromPage(), 1500);
+            schedulePreloadOther();
+            Diagnostics.log("warm-cache adopt slot" + slotNumber()
+                + " instant=true");
+        } else if (warmAdopted) {
+            // Warming page still finishing: poster/placeholder,
+            // NO spinner overlay; prove content, don't reload.
+            hideAgentLoading();
+            showPoster();
+            try { web.onResume(); } catch (Throwable ignored) { }
+            // v51: warming-adopted page may have finished under
+            // preload client with no hook/bridge; inject now or
+            // download taps fall back to listener-only (silent
+            // blob-revoke race).
+            injectBridgeShim();
+            injectDownloadHook();
+            handler.postDelayed(() -> {
+                if (!destroyed && !agentContentSeen)
+                    checkAgentContent(web == null ? null : web.getUrl());
+            }, 3000);
+        } else if (!restored) {
+            // True miss: poster (if any) under the loading overlay.
+            showPoster();
+            showAgentLoading("Loading Muse");
+            web.loadUrl(restoreUrl());
+            handler.postDelayed(() -> {
+                if (!destroyed && !agentContentSeen)
+                    checkAgentContent(web == null ? null : web.getUrl());
+            }, 20000);
+        } else { showPoster(); showAgentLoading("Restoring page"); }
         if ("open-url".equals(mode)) openLinkedUrl(getIntent());
         if ("team".equals(mode)) startTeamFlow();
         if ("probe".equals(mode)) startProbeFlow();
-        if ("usage".equals(mode)) {
-            handler.postDelayed(this::startUsageDiscovery, 2500);
+        if ("usage".equals(mode) || "usage-guided".equals(mode)
+                || "usage-auto".equals(mode)) {
+            // v55: explicit manual-capture fallback only (silent
+            // capture is primary and never opens this screen).
+            handler.postDelayed(this::startGuidedUsageCapture,
+                1200);
         }
         if ("download-retry".equals(mode)) {
             String did = getIntent().getStringExtra("downloadId");
@@ -191,14 +295,24 @@ public abstract class BaseSlotActivity extends Activity {
         readSlotExtras(intent);
         refreshTitle();
         String mode = intent.getStringExtra("mode");
-        if ("close".equals(mode)) { closeSlotProcess(); return; }
+        if ("close".equals(mode)) {
+            if (profileMode()) {
+                noParkOnDestroy = true;
+                WarmAgentCache.evict(slotNumber());
+                finish(); return;
+            }
+            closeSlotProcess(); return;
+        }
         if ("reset".equals(mode)) { resetSlotData(); return; }
-        if (web != null && web.getUrl() == null) web.loadUrl(restoreUrl());
+        if (profileGateError == null && web != null
+                && web.getUrl() == null) web.loadUrl(restoreUrl());
         if ("open-url".equals(mode)) openLinkedUrl(intent);
         if ("team".equals(mode)) startTeamFlow();
         if ("probe".equals(mode)) startProbeFlow();
-        if ("usage".equals(mode)) {
-            handler.postDelayed(this::startUsageDiscovery, 1500);
+        if ("usage".equals(mode) || "usage-guided".equals(mode)
+                || "usage-auto".equals(mode)) {
+            handler.postDelayed(this::startGuidedUsageCapture,
+                800);
         }
         if ("download-retry".equals(mode)) {
             String did = intent.getStringExtra("downloadId");
@@ -241,7 +355,7 @@ public abstract class BaseSlotActivity extends Activity {
         }
         if (slotColors == null) {
             slotColors = new int[SlotStore.SLOT_COUNT];
-            for (int i = 0; i < slotColors.length; i++) slotColors[i] = SlotStore.PALETTE[i];
+            for (int i = 0; i < slotColors.length; i++) slotColors[i] = SlotStore.palette()[i];
         }
         if (slotRoles == null) {
             slotRoles = new String[SlotStore.SLOT_COUNT];
@@ -257,13 +371,16 @@ public abstract class BaseSlotActivity extends Activity {
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Theme.BG);
+        if (SakugaUi.on()) root.setBackground(
+            new SakugaUi.GridDrawable(this));
+        else root.setBackgroundColor(Theme.BG);
 
         // Slim top bar: home | avatar+name | reload | menu
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(Theme.SURFACE);
+        bar.setBackgroundColor(SakugaUi.on()
+            ? Theme.SAKUGA_RAIL : Theme.SURFACE);
         bar.setPadding(dp(6), dp(5), dp(6), dp(5));
 
         bar.addView(barButton(R.drawable.ic_house, "Home", v -> goHome()));
@@ -274,6 +391,7 @@ public abstract class BaseSlotActivity extends Activity {
         headTap.setGravity(Gravity.CENTER_VERTICAL);
         headTap.setLayoutParams(new LinearLayout.LayoutParams(0,
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        headTap.setMinimumHeight(dp(48)); // v58 touch floor
         headTap.setContentDescription("Agent profile, long press");
         headTap.setOnLongClickListener(v -> {
             showSlotProfileSheet();
@@ -283,6 +401,7 @@ public abstract class BaseSlotActivity extends Activity {
         AvatarView avatar = new AvatarView(this);
         topAvatar = avatar;
         SlotStore picStore = new SlotStore(this);
+        avatar.setAnimatedEnabled(true);
         avatar.setAgent(picStore.avatarBitmap(slotNumber()), myName(), slotNumber(),
             Theme.ACCENT, true);
         LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(40), dp(40));
@@ -294,6 +413,7 @@ public abstract class BaseSlotActivity extends Activity {
         titleView.setTextSize(16);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setMaxLines(1);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         titleView.setPadding(dp(6), 0, dp(4), 0);
         titleView.setLayoutParams(new LinearLayout.LayoutParams(
             0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -321,13 +441,19 @@ public abstract class BaseSlotActivity extends Activity {
         errorPanel = buildErrorPanel();
         errorPanel.setVisibility(View.GONE);
         webHolder.addView(errorPanel);
+        posterPanel = buildPosterPanel();
+        posterPanel.setVisibility(View.GONE);
+        webHolder.addView(posterPanel);
+        loadingPanel = buildLoadingPanel();
+        webHolder.addView(loadingPanel);
 
         // Bottom quick slot switcher (v10): ⌂ + connected agents only
         // + add chip — same rule as the rail, no numbered empty slots.
         LinearLayout switcher = new LinearLayout(this);
         switcher.setOrientation(LinearLayout.HORIZONTAL);
         switcher.setGravity(Gravity.CENTER);
-        switcher.setBackgroundColor(Theme.SURFACE);
+        switcher.setBackgroundColor(SakugaUi.on()
+            ? Theme.SAKUGA_RAIL : Theme.SURFACE);
         switcher.setPadding(dp(8), dp(7), dp(8), dp(9));
 
         FrameLayout homeChip = iconChip(R.drawable.ic_house, "Home");
@@ -370,7 +496,10 @@ public abstract class BaseSlotActivity extends Activity {
         // composer and bottom chips without covering send (bottom
         // margin clears switcher + Muse composer).
         FrameLayout overlay = new FrameLayout(this);
-        overlay.setBackgroundColor(Theme.BG);
+        rootOverlay = overlay;
+        if (SakugaUi.on()) overlay.setBackground(
+            new SakugaUi.GridDrawable(this));
+        else overlay.setBackgroundColor(Theme.BG);
         overlay.addView(root, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT));
@@ -423,22 +552,35 @@ public abstract class BaseSlotActivity extends Activity {
     }
 
     private TextView chip(String label, boolean active, int accent) {
-        TextView t = new TextView(this);
+        TextView t;
+        if (SakugaUi.on()) {
+            t = new SakugaUi.SkewChip(this, active
+                ? Theme.SAKUGA_OCEAN_TEXT_BG : Theme.SAKUGA_CARD,
+                true);
+            t.setTextColor(active
+                ? 0xFFFFFFFF : Theme.SAKUGA_INK);
+            t.setTypeface(SakugaUi.heavyCondensed());
+            SakugaUi.attachPressOnly(t);
+        } else {
+            t = new TextView(this);
+            t.setTypeface(active
+                ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            t.setTextColor(active ? Theme.ON_SOFT : Theme.MUTED);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(13));
+            if (active) {
+                bg.setColor(Theme.ACCENT_SOFT);
+            } else {
+                bg.setColor(Theme.INPUT);
+                bg.setStroke(dp(1), Theme.BORDER);
+            }
+            t.setBackground(bg);
+        }
         t.setText(label);
+        t.setSingleLine(true);
         t.setTextSize(15);
         t.setGravity(Gravity.CENTER);
-        t.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        t.setTextColor(active ? Theme.TEXT : Theme.MUTED);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(13));
-        if (active) {
-            bg.setColor(Theme.ACCENT_SOFT);
-        } else {
-            bg.setColor(Theme.INPUT);
-            bg.setStroke(dp(1), Theme.BORDER);
-        }
-        t.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 1f);
         lp.setMargins(dp(3), 0, dp(3), 0);
         t.setLayoutParams(lp);
         t.setClickable(!active);
@@ -454,12 +596,17 @@ public abstract class BaseSlotActivity extends Activity {
         iv.setLayoutParams(ilp);
         b.addView(iv);
         b.setContentDescription(desc);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(12));
-        bg.setColor(Theme.INPUT);
-        bg.setStroke(dp(1), Theme.BORDER);
-        b.setBackground(MainActivity.ripple(bg));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(46), dp(42));
+        if (SakugaUi.on()) {
+            b.setBackground(SakugaUi.squareButton(this));
+            SakugaUi.attachPressOnly(b);
+        } else {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(12));
+            bg.setColor(Theme.INPUT);
+            bg.setStroke(dp(1), Theme.BORDER);
+            b.setBackground(MainActivity.ripple(bg));
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
         lp.setMargins(dp(3), 0, dp(3), 0);
         b.setLayoutParams(lp);
         b.setClickable(true);
@@ -469,24 +616,189 @@ public abstract class BaseSlotActivity extends Activity {
 
     private FrameLayout iconChip(int iconRes, String desc) {
         FrameLayout t = new FrameLayout(this);
-        ImageView iv = Icons.view(this, iconRes, Theme.MUTED, 20);
+        ImageView iv = Icons.view(this, iconRes,
+            SakugaUi.on() ? Theme.SAKUGA_INK : Theme.MUTED, 20);
         FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(20), dp(20));
         ilp.gravity = Gravity.CENTER;
         iv.setLayoutParams(ilp);
         t.addView(iv);
         t.setContentDescription(desc);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(13));
-        bg.setColor(Theme.INPUT);
-        bg.setStroke(dp(1), Theme.BORDER);
-        t.setBackground(MainActivity.ripple(bg));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        if (SakugaUi.on()) {
+            t.setBackground(SakugaUi.squareButton(this));
+            SakugaUi.attachPressOnly(t);
+        } else {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(13));
+            bg.setColor(Theme.INPUT);
+            bg.setStroke(dp(1), Theme.BORDER);
+            t.setBackground(MainActivity.ripple(bg));
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 1f);
         lp.setMargins(dp(3), 0, dp(3), 0);
         t.setLayoutParams(lp);
         t.setClickable(true);
         return t;
     }
 
+    private LinearLayout buildLoadingPanel() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setGravity(Gravity.CENTER);
+        // Translucent so a poster snapshot shows through on a
+        // true-miss load instead of a blank screen.
+        panel.setBackgroundColor(
+            (Theme.BG & 0x00FFFFFF) | 0xCC000000);
+        panel.setPadding(dp(28), dp(28), dp(28), dp(28));
+        panel.setLayoutParams(new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT));
+        ProgressBar spin = new ProgressBar(this);
+        spin.setIndeterminateTintList(
+            android.content.res.ColorStateList.valueOf(Theme.ACCENT));
+        LinearLayout.LayoutParams slp =
+            new LinearLayout.LayoutParams(dp(44), dp(44));
+        slp.gravity = Gravity.CENTER_HORIZONTAL;
+        spin.setLayoutParams(slp);
+        panel.addView(spin);
+        loadingText = new TextView(this);
+        loadingText.setTextColor(Theme.TEXT);
+        loadingText.setTextSize(16);
+        loadingText.setGravity(Gravity.CENTER);
+        loadingText.setPadding(0, dp(16), 0, 0);
+        panel.addView(loadingText);
+        return panel;
+    }
+    /** v50 poster: last snapshot of this agent (or a static
+     *  name placeholder when none) shown while warming / under
+     *  the miss overlay, so switching feels instant. It is a
+     *  picture, never interactive, and hides on content proof. */
+    private FrameLayout buildPosterPanel() {
+        FrameLayout panel = new FrameLayout(this);
+        panel.setBackgroundColor(Theme.BG);
+        panel.setLayoutParams(new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT));
+        posterImage = new ImageView(this);
+        posterImage.setScaleType(ImageView.ScaleType.FIT_XY);
+        posterImage.setLayoutParams(new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT));
+        panel.addView(posterImage);
+        posterText = new TextView(this);
+        posterText.setTextColor(Theme.TEXT);
+        posterText.setTextSize(16);
+        posterText.setGravity(Gravity.CENTER);
+        GradientDrawable chipBg = new GradientDrawable();
+        chipBg.setCornerRadius(dp(14));
+        chipBg.setColor((Theme.SURFACE & 0x00FFFFFF) | 0xE6000000);
+        chipBg.setStroke(dp(1), Theme.BORDER);
+        posterText.setBackground(chipBg);
+        posterText.setPadding(dp(16), dp(10), dp(16), dp(10));
+        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        posterText.setLayoutParams(tlp);
+        panel.addView(posterText);
+        return panel;
+    }
+    private void showPoster() {
+        if (posterPanel == null || destroyed) return;
+        android.graphics.Bitmap bmp =
+            WarmAgentCache.poster(slotNumber());
+        if (bmp != null) {
+            posterImage.setImageBitmap(bmp);
+            posterImage.setVisibility(View.VISIBLE);
+        } else {
+            posterImage.setImageBitmap(null);
+            posterImage.setVisibility(View.GONE);
+        }
+        posterText.setText("Opening " + myName() + "\u2026");
+        posterPanel.setVisibility(View.VISIBLE);
+        posterPanel.bringToFront();
+        if (loadingPanel != null
+                && loadingPanel.getVisibility() == View.VISIBLE)
+            loadingPanel.bringToFront();
+    }
+    private void hidePoster() {
+        if (posterPanel != null)
+            posterPanel.setVisibility(View.GONE);
+    }
+    private void showAgentLoading(String stage) {
+        if (loadingPanel == null || destroyed) return;
+        loadingText.setText("Opening " + myName() + "\u2026\n"
+            + stage);
+        loadingPanel.setVisibility(View.VISIBLE);
+        loadingPanel.bringToFront();
+        Diagnostics.log("agent load slot" + slotNumber()
+            + " stage=" + stage);
+    }
+    private void hideAgentLoading() {
+        if (loadingPanel != null)
+            loadingPanel.setVisibility(View.GONE);
+    }
+    /** v48: after load, prove content (composer or real text).
+     *  Blank/about:blank -> reload Muse home once, then error. */
+    private void checkAgentContent(String url) {
+        if (web == null || destroyed) return;
+        web.evaluateJavascript(
+            "(function(){try{var t=document.body?"
+            + "document.body.innerText.trim():'';"
+            + "return JSON.stringify({composer:"
+            + "!!document.querySelector('textarea'),"
+            + "textLen:t.length,path:location.pathname});"
+            + "}catch(e){return '{}';}})()",
+            v -> {
+                if (destroyed) return;
+                boolean composer = v != null
+                    && v.contains("composer") && v.contains("true");
+                int textLen = 0;
+                try {
+                    java.util.regex.Matcher m = java.util.regex
+                        .Pattern.compile("textLen[^0-9]*([0-9]+)")
+                        .matcher(v == null ? "" : v);
+                    if (m.find()) textLen = Integer.parseInt(m.group(1));
+                } catch (Throwable ignored) { }
+                boolean blank = url == null || url.isEmpty()
+                    || url.startsWith("about:")
+                    || (!composer && textLen < 20);
+                Diagnostics.log("agent load slot" + slotNumber()
+                    + " stage=content composer=" + composer
+                    + " textLen=" + textLen + " blank=" + blank
+                    + " path=" + pathShape(url));
+                if (!blank) {
+                    agentContentSeen = true;
+                    // v51: content proof = hook readiness point
+                    // for warm/preload-adopted pages.
+                    injectBridgeShim();
+                    injectDownloadHook();
+                    hideAgentLoading();
+                    hidePoster();
+                    rememberCurrentEntry();
+                    // v50: preload the other agent immediately
+                    // after first content proof (250ms settle),
+                    // not on a resettable 4s idle timer.
+                    schedulePreloadOther();
+                    return;
+                }
+                if (!agentLoadWatchdogReloaded) {
+                    agentLoadWatchdogReloaded = true;
+                    showAgentLoading("Page was blank \u2014 retrying");
+                    Diagnostics.log("agent load slot" + slotNumber()
+                        + " stage=blank-watchdog reload=home");
+                    web.loadUrl(HOME);
+                    handler.postDelayed(() -> {
+                        if (!destroyed && !agentContentSeen)
+                            checkAgentContent(web.getUrl());
+                    }, 12000);
+                } else {
+                    hideAgentLoading();
+                    showError("This agent page stayed blank.\n"
+                        + "Your login is safe \u2014 do not clear "
+                        + "app data. Tap Try again, or go back and "
+                        + "reopen " + myName() + ".");
+                }
+            });
+    }
     private LinearLayout buildErrorPanel() {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
@@ -514,14 +826,23 @@ public abstract class BaseSlotActivity extends Activity {
         Button retry = new Button(this);
         retry.setText("Try again");
         retry.setAllCaps(false);
-        retry.setTextColor(Theme.TEXT);
+        retry.setTextColor(Theme.ON_ACCENT);
         GradientDrawable retryBg = new GradientDrawable();
         retryBg.setCornerRadius(dp(12));
         retryBg.setColor(Theme.ACCENT);
         retry.setBackground(retryBg);
         retry.setOnClickListener(v -> {
             hideError();
-            if (web != null) {
+            if (web == null) {
+                // Renderer recovery budget path: fresh page once
+                // the owner explicitly asks.
+                rendererRecoveryAt.remove(slotNumber());
+                switchOutcome = V50.SWITCH_MISS;
+                createWebView();
+                showPoster();
+                showAgentLoading("Loading Muse");
+                web.loadUrl(restoreUrl());
+            } else if (web != null) {
                 String url = web.getUrl();
                 if (url == null || url.startsWith("about:")) web.loadUrl(HOME);
                 else web.reload();
@@ -549,6 +870,7 @@ public abstract class BaseSlotActivity extends Activity {
 
     private void showError(String message) {
         if (destroyed) return;
+        hideAgentLoading();
         errorText.setText(message);
         errorPanel.setVisibility(View.VISIBLE);
         errorPanel.bringToFront();
@@ -575,8 +897,9 @@ public abstract class BaseSlotActivity extends Activity {
         items.add(new Ui.MenuItem(R.drawable.ic_download_bold, "Downloads",
             "Files downloaded in znode", () -> openDownloads()));
         items.add(new Ui.MenuItem(R.drawable.ic_zap, "Refresh weekly usage",
-            "Check " + myName() + "'s usage ring",
-            () -> startUsageDiscovery()));
+            "Checked silently in the background — "
+                + "keep working, page stays put",
+            () -> refreshUsageManual()));
         items.add(new Ui.MenuItem(R.drawable.ic_activity, "Probe checklist",
             "Team-session probe status", () -> showProbeOverlay()));
         items.add(new Ui.MenuItem(R.drawable.ic_users, "Profile",
@@ -642,6 +965,16 @@ public abstract class BaseSlotActivity extends Activity {
 
     private void goHome() {
         if (busyGuard()) return;
+        cancelGuidedUsageCapture(false);
+        Phase6.noteInternalNav();
+        if (profileMode()) {
+            // Main is underneath in the same task; finishing lands
+            // on the explicit returnTo destination Main stored.
+            finish();
+            overridePendingTransition(android.R.anim.fade_in,
+                android.R.anim.fade_out);
+            return;
+        }
         Intent i = new Intent(this, MainActivity.class);
         i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         startActivity(i);
@@ -651,6 +984,7 @@ public abstract class BaseSlotActivity extends Activity {
 
     private void openDownloads() {
         if (busyGuard()) return;
+        Phase6.noteInternalNav();
         Intent i = new Intent(this, MainActivity.class);
         i.putExtra("openTab", "downloads");
         i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -661,7 +995,17 @@ public abstract class BaseSlotActivity extends Activity {
 
     private void switchToSlot(int target) {
         if (busyGuard()) return;
-        Intent i = new Intent(this, SlotStore.slotClass(target));
+        Phase6.noteInternalNav();
+        boolean targetMigrated = EngineProfiles.migrated(this, target);
+        // v49: migrated -> migrated switches in place between
+        // warm WebViews. No activity finish, no Muse reload.
+        if (profileMode() && targetMigrated
+                && EngineProfiles.canRunHeadlessSlot(this, target)) {
+            switchWarm(target);
+            return;
+        }
+        Intent i = new Intent(this, targetMigrated
+            ? AgentActivity.class : SlotStore.slotClass(target));
         i.putExtra("slot", target);
         i.putExtra("names", slotNames);
         i.putExtra("manualNames", slotManualNames);
@@ -669,8 +1013,397 @@ public abstract class BaseSlotActivity extends Activity {
         i.putExtra("roles", slotRoles);
         startActivity(i);
         overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
-        // Keep this slot's activity/process warm in its own task so switching
-        // back is instant and its Muse page state survives.
+        // v47: profile agent is replaced (never retarget a live
+        // WebView to another profile); legacy slot stays warm in
+        // its own excluded-from-Recents task for instant return.
+        if (profileMode()) finish();
+    }
+
+    // ---------- v49 warm switch ----------
+    private WarmAgentCache.Entry currentEntry() {
+        return warmWebs.get(slotNumber());
+    }
+
+    private void rememberCurrentEntry() {
+        if (!profileMode() || web == null) return;
+        WarmAgentCache.Entry e = currentEntry();
+        if (e == null || e.web != web) {
+            e = new WarmAgentCache.Entry(slotNumber(), web,
+                EngineProfiles.generation(this, slotNumber()),
+                agentContentSeen);
+            warmWebs.put(slotNumber(), e);
+        }
+        e.contentSeen = agentContentSeen;
+        e.identityAttempts = identityAttempts;
+        e.lastIdentityAttemptAt = lastIdentityAttemptAt;
+        e.lastUsedAt = System.currentTimeMillis();
+    }
+
+    private void switchWarm(int target) {
+        long t0 = System.currentTimeMillis();
+        if (target == slotNumber()) return;
+        // Guided capture is bound to the leaving slot.
+        cancelGuidedUsageCapture(false);
+        if (web != null) saveRestorePoint(web.getUrl());
+        rememberCurrentEntry();
+        // Snapshot + guard the page we are leaving: poster for
+        // its next switch, guard client bound to ITS slot so a
+        // hidden renderer death evicts only that entry (v49 kept
+        // the visible activity client, which would have
+        // recreated the wrong page).
+        WarmAgentCache.Entry leaving = currentEntry();
+        if (web != null) {
+            if (agentContentSeen)
+                WarmAgentCache.capturePoster(slotNumber(), web);
+            try { web.onPause(); } catch (Throwable ignored) { }
+            WarmAgentCache.detach(web);
+            if (leaving != null && leaving.web == web) {
+                final int leavingSlot = leaving.slot;
+                try {
+                    web.setWebChromeClient(null);
+                    web.setDownloadListener(null);
+                    web.setWebViewClient(WarmAgentCache.guardClient(
+                        leaving,
+                        () -> warmWebs.remove(leavingSlot)));
+                } catch (Throwable ignored) { }
+            }
+        }
+        if (downloadBubble != null) downloadBubble.stop();
+        setCurrentSlot(target);
+        getIntent().putExtra("slot", target);
+        agentLoadWatchdogReloaded = false;
+        profileGateError = null;
+        warmAdopted = false;
+        // v51 arch audit: per-slot state must not leak across
+        // warm switch (fresh miss inherited exhausted budgets,
+        // desktop UA, dedupe key). Warm adopt restores
+        // identityAttempts from its entry in createWebView.
+        identityAttempts = 0;
+        regionFailures = 0;
+        usageAttempts = 0;
+        desktopUa = false;
+        lastDownloadKey = "";
+        avatarGrabArmedUntil = 0L;
+        buildUi();
+        createWebView(); // adopts warm/parked or creates fresh
+        if (profileGateError != null) { showProfileGate(); return; }
+        switchOutcome = V50.switchOutcome(warmAdopted,
+            agentContentSeen);
+        WarmAgentCache.noteSwitch(switchOutcome);
+        if (V50.SWITCH_HIT.equals(switchOutcome)) {
+            hideAgentLoading();
+            hidePoster();
+            try { web.onResume(); } catch (Throwable ignored) { }
+            injectBridgeShim();
+            injectDownloadHook();
+            scheduleUsageScrape(2500, false);
+            handler.postDelayed(() -> grabIdentityFromPage(), 1500);
+        } else if (V50.SWITCH_WARMING.equals(switchOutcome)) {
+            // Adopted page still loading: poster/placeholder
+            // only, NO spinner overlay.
+            hideAgentLoading();
+            showPoster();
+            try { web.onResume(); } catch (Throwable ignored) { }
+            handler.postDelayed(() -> {
+                if (!destroyed && !agentContentSeen)
+                    checkAgentContent(web == null ? null : web.getUrl());
+            }, 3000);
+        } else {
+            // True miss: loading overlay over the poster.
+            showPoster();
+            showAgentLoading("Loading Muse");
+            web.loadUrl(restoreUrl());
+            handler.postDelayed(() -> {
+                if (!destroyed && !agentContentSeen)
+                    checkAgentContent(web == null ? null : web.getUrl());
+            }, 20000);
+        }
+        Diagnostics.log("warm-switch slot" + target
+            + " hit=" + V50.SWITCH_HIT.equals(switchOutcome)
+            + " outcome=" + switchOutcome
+            + " ms=" + (System.currentTimeMillis() - t0)
+            + " " + WarmAgentCache.stats());
+        trimWarmWebs();
+        schedulePreloadOther();
+    }
+
+    private void trimWarmWebs() {
+        int cap = WarmAgentCache.cap(this);
+        java.util.List<Integer> order =
+            new java.util.ArrayList<>(warmWebs.keySet());
+        for (int slot : V49.warmEvictions(order, cap, slotNumber())) {
+            WarmAgentCache.Entry e = warmWebs.remove(slot);
+            if (e != null) {
+                WarmAgentCache.destroy(e);
+                Diagnostics.log("warm-switch evict slot" + slot
+                    + " cap=" + cap);
+            }
+        }
+    }
+
+    /** Preload the next migrated agent immediately after
+     *  content proof / a warm switch (250ms settle), one at a
+     *  time, cap-bounded, never the visible slot, identity/
+     *  generation guarded. v49 used a 4s idle timer that every
+     *  content check and switch reset, so it starved
+     *  (preloads=0 on the phone). A pending preload is never
+     *  reset by later schedule calls. */
+    private void schedulePreloadOther() {
+        if (!profileMode() || destroyed || preloadPending
+                || preloadInFlight > 0) return;
+        preloadPending = true;
+        preloadRunnable = () -> {
+            preloadPending = false;
+            if (destroyed) return;
+            if (teamActive || probeActive || usageNavActive) {
+                // Busy with real work: retry shortly instead of
+                // dropping the preload on the floor.
+                handler.postDelayed(this::schedulePreloadOther, 3000);
+                return;
+            }
+            SlotStore store = new SlotStore(this);
+            java.util.List<Integer> candidates =
+                new java.util.ArrayList<>();
+            java.util.Set<Integer> alreadyWarm =
+                new java.util.HashSet<>(warmWebs.keySet());
+            for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+                if (!store.isNamedAgent(s)) continue;
+                if (!EngineProfiles.canRunHeadlessSlot(this, s))
+                    continue;
+                candidates.add(s);
+                if (WarmAgentCache.hasWarm(s,
+                        EngineProfiles.generation(this, s)))
+                    alreadyWarm.add(s);
+            }
+            int next = V50.preloadNext(slotNumber(),
+                WarmAgentCache.cap(this), alreadyWarm.size(),
+                preloadInFlight, candidates, alreadyWarm);
+            if (next > 0) preloadSlot(next);
+        };
+        handler.postDelayed(preloadRunnable, V50.PRELOAD_DELAY_MS);
+    }
+
+    private void preloadSlot(int slot) {
+        preloadInFlight = slot;
+        try {
+            WebView pw = new WebView(this);
+            String err = EngineProfiles.applyProfile(pw, this, slot);
+            if (err != null) {
+                try { pw.destroy(); } catch (Throwable ignored) { }
+                Diagnostics.log("warm-preload slot" + slot
+                    + " code=profile-gate");
+                preloadInFlight = 0;
+                return;
+            }
+            WebSettings st = pw.getSettings();
+            st.setJavaScriptEnabled(true);
+            st.setDomStorageEnabled(true);
+            st.setAllowFileAccess(false);
+            st.setAllowContentAccess(false);
+            st.setMixedContentMode(
+                WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+            st.setUseWideViewPort(true);
+            st.setLoadWithOverviewMode(true);
+            try {
+                CookieManager.getInstance().setAcceptCookie(true);
+                CookieManager.getInstance()
+                    .setAcceptThirdPartyCookies(pw, true);
+            } catch (Throwable ignored) { }
+            final WarmAgentCache.Entry e = new WarmAgentCache.Entry(
+                slot, pw, EngineProfiles.generation(this, slot),
+                false);
+            e.preloaded = true;
+            final boolean[] settled = {false};
+            pw.setWebViewClient(new WebViewClient() {
+                @Override public boolean shouldOverrideUrlLoading(
+                        WebView v, WebResourceRequest req) {
+                    String url = req.getUrl() == null ? ""
+                        : req.getUrl().toString();
+                    return EngineProfiles.navDecision(url,
+                        req.isForMainFrame())
+                        != EngineProfiles.Nav.ALLOW;
+                }
+                @Override public void onPageFinished(WebView v,
+                        String url) {
+                    v.evaluateJavascript(
+                        "(function(){try{var t=document.body?"
+                        + "document.body.innerText.trim():'';"
+                        + "return JSON.stringify({composer:"
+                        + "!!document.querySelector('textarea'),"
+                        + "textLen:t.length});}"
+                        + "catch(e){return '{}';}})()",
+                        val -> {
+                            // Generation guard: a swap/reset
+                            // during preload kills this entry.
+                            if (EngineProfiles.generation(
+                                    BaseSlotActivity.this, slot)
+                                    != e.generation) {
+                                if (warmWebs.get(slot) == e)
+                                    warmWebs.remove(slot);
+                                WarmAgentCache.destroy(e);
+                                settlePreload(slot, settled);
+                                return;
+                            }
+                            boolean composer = val != null
+                                && val.contains("composer")
+                                && val.contains("true");
+                            int textLen = 0;
+                            try {
+                                java.util.regex.Matcher m =
+                                    java.util.regex.Pattern.compile(
+                                        "textLen[^0-9]*([0-9]+)")
+                                        .matcher(val == null ? "" : val);
+                                if (m.find()) textLen =
+                                    Integer.parseInt(m.group(1));
+                            } catch (Throwable ignored) { }
+                            if ((composer || textLen >= 20)
+                                    && !e.contentSeen) {
+                                e.contentSeen = true;
+                                WarmAgentCache.notePreloadContent();
+                                Diagnostics.log("warm-preload slot"
+                                    + slot + " content=true");
+                            }
+                            settlePreload(slot, settled);
+                        });
+                }
+                @Override public boolean onRenderProcessGone(
+                        WebView v, RenderProcessGoneDetail d) {
+                    e.dead = true;
+                    e.contentSeen = false;
+                    WarmAgentCache.noteRendererGone(slot);
+                    if (warmWebs.get(slot) == e)
+                        warmWebs.remove(slot);
+                    WarmAgentCache.destroy(e);
+                    Diagnostics.log("warm-preload slot" + slot
+                        + " code=render-process-gone");
+                    settlePreload(slot, settled);
+                    return true;
+                }
+            });
+            int w = getResources().getDisplayMetrics().widthPixels;
+            int h = getResources().getDisplayMetrics().heightPixels;
+            if (w <= 0) w = 1080;
+            if (h <= 0) h = 1920;
+            pw.measure(View.MeasureSpec.makeMeasureSpec(w,
+                    View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h,
+                    View.MeasureSpec.EXACTLY));
+            pw.layout(0, 0, w, h);
+            warmWebs.put(slot, e);
+            WarmAgentCache.notePreload();
+            // v52 root: register bridge BEFORE load. A listener
+            // added after the document loaded never injects
+            // window.ZnodeBridgeNative into it (SPA nav doesn't
+            // count) — shim sends threw silently and the hook
+            // preventDefaulted taps into the void.
+            preRegisterBridge(pw, slot);
+            pw.loadUrl(restoreUrlFor(slot));
+            Diagnostics.log("warm-preload slot" + slot + " start");
+            trimWarmWebs();
+            // Sequential cap: if this preload never settles,
+            // free the slot after 30s (entry stays warming).
+            handler.postDelayed(() -> settlePreload(slot, settled),
+                30000);
+        } catch (Throwable t) {
+            preloadInFlight = 0;
+            Diagnostics.log("warm-preload slot" + slot
+                + " failed: " + t);
+        }
+    }
+
+    /** One preload settled: free the sequential slot and chain
+     *  the next candidate (cap still bounds the total). */
+    private void settlePreload(int slot, boolean[] settled) {
+        if (settled[0]) return;
+        settled[0] = true;
+        if (preloadInFlight == slot) preloadInFlight = 0;
+        if (!destroyed) schedulePreloadOther();
+    }
+
+    private boolean autoIdentityBlocked(int slot) {
+        boolean manual = slotManualNames != null
+            && slot >= 1 && slot <= slotManualNames.length
+            && slotManualNames[slot - 1];
+        return V55.usageIdentityBlocked(
+            EngineProfiles.migrated(this, slot),
+            EngineProfiles.mismatchOverridden(this, slot),
+            manual, myName(),
+            EngineProfiles.detectedName(this, slot));
+    }
+
+    /** v55 manual usage refresh: SILENT capture on a separate
+     *  hidden page behind this screen. The visible page, its
+     *  drawer, scroll and draft are never touched; the user
+     *  keeps working. Checking toast, then result toast or
+     *  failure dialog (Retry silent / Capture manually /
+     *  Later). Manual capture is fallback only. */
+    private void refreshUsageManual() {
+        final int slot = slotNumber();
+        TopToast.show(this, "Checking " + myName()
+            + " weekly usage silently…", false);
+        SilentUsage.refreshManual(this, slot, profileMode(),
+            myName(),
+            slotManualNames != null
+                && slotManualNames[slot - 1],
+            (s2, ok, percent, reset, code, streak) -> {
+                if (destroyed || isFinishing() || isDestroyed())
+                    return;
+                if (ok) {
+                    TopToast.show(this, V53.plainUsageSuccess(
+                        myName(), percent, reset), true);
+                } else {
+                    String msg = V55.plainAutoFailure(myName(),
+                        code);
+                    if (V55.manualFallbackOffered(streak))
+                        msg += "\n\nSilent check has failed "
+                            + streak + " times — manual capture "
+                            + "is recommended this time.";
+                    Ui.builder(this)
+                        .setTitle("Weekly usage not updated")
+                        .setMessage(msg)
+                        .setPositiveButton("Retry silently",
+                            (d, w) -> refreshUsageManual())
+                        .setNeutralButton("Capture manually",
+                            (d, w) -> startGuidedUsageCapture())
+                        .setNegativeButton("Later", null)
+                        .show();
+                }
+            });
+        Diagnostics.log("usage manual slot" + slot
+            + " route=silent");
+    }
+
+    private void refreshUsageHeadless() {
+        final int slot = slotNumber();
+        boolean ok = UsageCoordinator.refreshNow(this, slot,
+            (s, success, percent, reset, code) -> {
+                if (destroyed || isFinishing() || isDestroyed())
+                    return;
+                if (success) {
+                    TopToast.show(this, V53.plainUsageSuccess(
+                        myName(), percent, reset), true);
+                } else {
+                    Ui.builder(this)
+                        .setTitle("Weekly usage not updated")
+                        .setMessage(V53.plainUsageFailure(
+                            myName(), code)
+                            + "\n\nOr capture manually: open "
+                            + "Settings \u2192 Weekly limit and "
+                            + "znode captures it automatically.")
+                        .setPositiveButton("Retry", (d, w) ->
+                            refreshUsageHeadless())
+                        .setNeutralButton("Capture manually",
+                            (d, w) -> startGuidedUsageCapture())
+                        .setNegativeButton("Later", null)
+                        .show();
+                }
+            });
+        TopToast.show(this, ok
+            ? "Checking " + myName() + " weekly usage…"
+            : "Usage refresh needs the migrated profile for "
+                + myName() + ".", !ok);
+        Diagnostics.log("usage manual slot" + slotNumber()
+            + " route=headless ok=" + ok);
     }
 
     @Override public void onBackPressed() {
@@ -711,11 +1444,60 @@ public abstract class BaseSlotActivity extends Activity {
     // ---------- WebView ----------
 
     private void createWebView() {
+        warmAdopted = false;
+        if (profileMode()) {
+            long gen = EngineProfiles.generation(this, slotNumber());
+            WarmAgentCache.Entry e = warmWebs.get(slotNumber());
+            if (e != null && (e.dead || e.generation != gen)) {
+                warmWebs.remove(slotNumber());
+                WarmAgentCache.destroy(e);
+                e = null;
+            }
+            if (e == null) e = WarmAgentCache.acquire(slotNumber(), gen);
+            if (e != null) {
+                web = e.web;
+                warmWebs.put(slotNumber(), e);
+                warmAdopted = true;
+                agentContentSeen = e.contentSeen;
+                identityAttempts = e.identityAttempts;
+                lastIdentityAttemptAt = e.lastIdentityAttemptAt;
+                WarmAgentCache.detach(web);
+                web.setLayoutParams(new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT));
+                webHolder.addView(web, 0);
+                setupWebView();
+                return;
+            }
+            agentContentSeen = false;
+        }
         web = new WebView(this);
+        if (profileMode()) {
+            // Fail closed BEFORE any navigation: unsupported or
+            // mismatched profile never loads the shared profile.
+            profileGateError = EngineProfiles.applyProfile(
+                web, this, slotNumber());
+            if (profileGateError != null)
+                Diagnostics.log("agent profile gate slot" + slotNumber()
+                    + " code=profile-gate");
+        }
         web.setLayoutParams(new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         webHolder.addView(web, 0);
         setupWebView();
+        rememberCurrentEntry();
+    }
+
+    private void showProfileGate() {
+        Ui.builder(this)
+            .setTitle("Could not open " + myName() + " safely")
+            .setMessage(profileGateError
+                + "\n\nNothing was loaded, so no other account was"
+                + " touched. Go back and try again, or re-run the"
+                + " profile sign-in from Settings.")
+            .setPositiveButton("Go back", (d, w) -> finish())
+            .setCancelable(false)
+            .show();
     }
 
     private void setupWebView() {
@@ -751,6 +1533,12 @@ public abstract class BaseSlotActivity extends Activity {
         // on user-initiated file taps, not arbitrary page scripts.
         web.setOnTouchListener((v, ev) -> {
             lastTouchAt = System.currentTimeMillis();
+            // v54 visible-learn: after a tap (drawer/Settings
+            // may open), scrape what the page now shows.
+            if (ev.getActionMasked()
+                    == android.view.MotionEvent.ACTION_UP)
+                scheduleVisibleUsageScrape(
+                    V54.VISIBLE_CLICK_DEBOUNCE_MS);
             return false;
         });
 
@@ -767,18 +1555,67 @@ public abstract class BaseSlotActivity extends Activity {
                 // blocked. Subframes keep web content only.
                 String url = req.getUrl() == null ? ""
                     : req.getUrl().toString();
+                // v52: main-frame file/blob/data navigation IS a
+                // download tap (location.href=blob:, signed file
+                // URL on muse.ai host). v51 let muse.ai file URLs
+                // load in-page (DownloadListener may never fire)
+                // and BLOCKed blob: with only a toast.
+                if (req.isForMainFrame()
+                        && (url.startsWith("blob:")
+                            || url.startsWith("data:")
+                            || DownloadPolicy.looksLikeFileUrl(url))) {
+                    noteDownloadSignal("nav-override", url, null);
+                    startDownload(url,
+                        web == null ? null : web.getSettings()
+                            .getUserAgentString(),
+                        null, null, -1,
+                        TapCapture.fileNameOf(url));
+                    return true;
+                }
+                // v52: hidden-iframe file loads were ALLOWed
+                // into invisibility (subframe DownloadListener
+                // not guaranteed).
+                if (!req.isForMainFrame()
+                        && DownloadPolicy.looksLikeFileUrl(url)) {
+                    noteDownloadSignal("subframe-nav", url, null);
+                    startDownload(url, null, null, null, -1,
+                        TapCapture.fileNameOf(url));
+                    return true;
+                }
                 switch (EngineProfiles.navDecision(url,
                         req.isForMainFrame())) {
                     case ALLOW: return false;
                     case EXTERNAL:
+                        // v51: file links download in-app (agent
+                        // cookies); other links go to the browser
+                        // WITH feedback if that fails — never a
+                        // silent tap.
+                        if (req.isForMainFrame()
+                                && DownloadPolicy.looksLikeFileUrl(url)) {
+                            startDownload(url,
+                                web == null ? null : web.getSettings()
+                                    .getUserAgentString(),
+                                null, null, -1, null);
+                            return true;
+                        }
                         try {
                             startActivity(new Intent(
                                 Intent.ACTION_VIEW, Uri.parse(url)));
-                        } catch (Throwable ignored) { }
+                        } catch (Throwable t) {
+                            TopToast.show(BaseSlotActivity.this,
+                                "No app can open that link", true);
+                            Diagnostics.log("slot nav-external-failed slot"
+                                + slotNumber()
+                                + " code=nav-external-failed");
+                        }
                         return true;
                     default:
                         Diagnostics.log("slot nav-blocked slot"
                             + slotNumber() + " code=nav-blocked");
+                        if (req.isForMainFrame())
+                            TopToast.show(BaseSlotActivity.this,
+                                "That link type is blocked in znode",
+                                true);
                         return true;
                 }
             }
@@ -787,15 +1624,29 @@ public abstract class BaseSlotActivity extends Activity {
                     android.graphics.Bitmap favicon) {
                 hideError();
                 progress.setVisibility(View.VISIBLE);
+                // Overlay only on a true miss; a warming adopted
+                // page keeps its poster, a hit shows the page.
+                if (!agentContentSeen
+                        && V50.switchShowsOverlay(switchOutcome))
+                    showAgentLoading("Loading Muse");
+                Diagnostics.log("agent load slot" + slotNumber()
+                    + " stage=started path=" + pathShape(url));
             }
 
             @Override public void doUpdateVisitedHistory(
                     WebView v, String url, boolean isReload) {
                 saveRestorePoint(url);
+                if (url != null && isMuseUrl(url)) {
+                    injectBridgeShim();
+                    injectDownloadHook();
+                }
             }
 
             @Override public void onPageFinished(WebView v, String url) {
                 progress.setVisibility(View.GONE);
+                Diagnostics.log("agent load slot" + slotNumber()
+                    + " stage=finished path=" + pathShape(url));
+                handler.postDelayed(() -> checkAgentContent(url), 1800);
                 saveRestorePoint(url);
                 CookieManager.getInstance().flush();
                 // v37: bridge shim first (muse.ai only), then the
@@ -827,6 +1678,8 @@ public abstract class BaseSlotActivity extends Activity {
                     handler.postDelayed(() -> grabIdentityFromPage(), 12000);
                     // v18: bounded weekly-usage scrape on slot open.
                     scheduleUsageScrape(3500, false);
+                    // v54 visible-learn on page finish.
+                    scheduleVisibleUsageScrape(1800);
                 }
             }
 
@@ -880,11 +1733,63 @@ public abstract class BaseSlotActivity extends Activity {
                 try { WebView.setWebContentsDebuggingEnabled(false); }
                 catch (Throwable ignored) { }
                 WebView popup = new WebView(BaseSlotActivity.this);
+                if (profileMode()) {
+                    String perr = EngineProfiles.applyProfile(
+                        popup, BaseSlotActivity.this, slotNumber());
+                    if (perr != null) {
+                        // v52: returning false was a silent tap.
+                        try { popup.destroy(); } catch (Throwable ignored) { }
+                        Diagnostics.log(TapCapture.stageLine(
+                            slotNumber(), "popup-profile-fail",
+                            "", "", "", "", TapCapture.DOWNLOAD_BUTTON));
+                        TopToast.show(BaseSlotActivity.this,
+                            "Download tap detected, but znode could "
+                            + "not open it safely. Tap the file "
+                            + "again.", true);
+                        if (downloadBubble != null)
+                            downloadBubble.pokePending(null);
+                        return false;
+                    }
+                }
                 popupWebViews.add(popup);
+                // v52: popup had no JS settings (defaults off in
+                // legacy) and no error surface — silent black hole.
+                try {
+                    WebSettings ps = popup.getSettings();
+                    ps.setJavaScriptEnabled(true);
+                    ps.setDomStorageEnabled(true);
+                    ps.setAllowFileAccess(false);
+                    ps.setMixedContentMode(
+                        WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+                } catch (Throwable ignored) { }
+                // v51: popups had NO download listener — a file
+                // tap in a popup showed nothing at all. Route
+                // through the same visible download path.
+                popup.setDownloadListener((durl, dua, dcd, dmime, dlen) -> {
+                    noteDownloadSignal("popup-listener", durl, null);
+                    startDownload(durl, dua, dcd, dmime, dlen, null);
+                });
                 // No bridge on popups, ever (v37): they only route
                 // muse/auth URLs into the slot, external links to
                 // the system browser, dangerous schemes nowhere.
                 popup.setWebViewClient(new WebViewClient() {
+                    // v52: the popup's INITIAL url never passes
+                    // shouldOverrideUrlLoading. A window.open(file)
+                    // popup must route here or it loads silently.
+                    @Override public void onPageStarted(WebView pv,
+                            String url,
+                            android.graphics.Bitmap favicon) {
+                        if (url != null && (url.startsWith("blob:")
+                                || url.startsWith("data:")
+                                || DownloadPolicy
+                                    .looksLikeFileUrl(url))) {
+                            noteDownloadSignal("popup-open", url,
+                                null);
+                            startDownload(url, null, null, null, -1,
+                                TapCapture.fileNameOf(url));
+                            try { pv.stopLoading(); } catch (Throwable ignored) { }
+                        }
+                    }
                     @Override public boolean shouldOverrideUrlLoading(
                             WebView pv, WebResourceRequest req) {
                         String url = req.getUrl() == null ? ""
@@ -897,19 +1802,57 @@ public abstract class BaseSlotActivity extends Activity {
                                     web.loadUrl(url);
                                 return true;
                             case EXTERNAL:
+                                if (req.isForMainFrame()
+                                        && DownloadPolicy
+                                            .looksLikeFileUrl(url)) {
+                                    noteDownloadSignal("popup-nav",
+                                        url, null);
+                                    startDownload(url, null, null,
+                                        null, -1, null);
+                                    return true;
+                                }
                                 try {
                                     startActivity(new Intent(
                                         Intent.ACTION_VIEW,
                                         Uri.parse(url)));
-                                } catch (Throwable ignored) { }
+                                } catch (Throwable t) {
+                                    TopToast.show(
+                                        BaseSlotActivity.this,
+                                        "No app can open that link",
+                                        true);
+                                }
                                 return true;
                             default:
+                                if (req.isForMainFrame()
+                                        && (url.startsWith("blob:")
+                                            || url.startsWith(
+                                                "data:"))) {
+                                    noteDownloadSignal(
+                                        "popup-nav-blob", url,
+                                        null);
+                                    startDownload(url, null,
+                                        null, null, -1, null);
+                                    return true;
+                                }
                                 Diagnostics.log("slot popup "
                                     + "nav-blocked slot"
                                     + slotNumber()
                                     + " code=nav-blocked");
+                                if (req.isForMainFrame())
+                                    TopToast.show(
+                                        BaseSlotActivity.this,
+                                        "That link type is blocked "
+                                        + "in znode", true);
                                 return true;
                         }
+                    }
+                    @Override public void onReceivedError(
+                            WebView pv, WebResourceRequest req,
+                            WebResourceError error) {
+                        if (req.isForMainFrame())
+                            TopToast.show(BaseSlotActivity.this,
+                                "A popup page could not load. "
+                                + "Tap the file again.", true);
                     }
                     @Override public boolean onRenderProcessGone(
                             WebView pv, RenderProcessGoneDetail d) {
@@ -941,6 +1884,31 @@ public abstract class BaseSlotActivity extends Activity {
                 catch (Throwable ignored) { }
             }
 
+            // v52 bridge-dead fallback: hook console.warns
+            // ZNODE_DL_TAP when ZnodeBridge is missing/broken, so
+            // a tap still produces native feedback + diagnostics.
+            @Override public boolean onConsoleMessage(
+                    android.webkit.ConsoleMessage msg) {
+                try {
+                    String m = msg == null ? "" : msg.message();
+                    if (m != null && m.startsWith("ZNODE_DL_TAP")) {
+                        Diagnostics.log(TapCapture.stageLine(
+                            slotNumber(), "console-fallback", "",
+                            "", "", m, TapCapture.DOWNLOAD_BUTTON));
+                        handler.post(() -> onDownloadTapDetected(
+                            "console-fallback", "", "", "", "",
+                            "", "", false, true));
+                        return true;
+                    }
+                    if (m != null && m.startsWith("ZNODE_DL_READY")) {
+                        Diagnostics.log("bridge download ready slot"
+                            + slotNumber() + " via=console");
+                        return true;
+                    }
+                } catch (Throwable ignored) { }
+                return false;
+            }
+
             @Override public boolean onShowFileChooser(WebView v,
                     ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (fileCallback != null) fileCallback.onReceiveValue(null);
@@ -960,6 +1928,7 @@ public abstract class BaseSlotActivity extends Activity {
         // data: — the old DownloadManager path silently failed on
         // blob:/data: Muse attachments. See Downloads.java.
         web.setDownloadListener((url, userAgent, contentDisposition, mimeType, len) -> {
+            noteDownloadSignal("download-listener", url, null);
             String pid = pendingRedispatchId;
             if (pid != null && System.currentTimeMillis()
                     < pendingRedispatchUntil && url != null) {
@@ -973,12 +1942,27 @@ public abstract class BaseSlotActivity extends Activity {
                 if (url.startsWith("blob:")) {
                     if (Downloads.resetBlob(this, pid)) {
                         if (info != null) info[0] = url;
+                        if (downloadBubble != null)
+                            downloadBubble.poke("redispatch");
                         fetchBlobInPage(pid, url);
+                    } else {
+                        Downloads.markFailed(this, pid,
+                            DownloadPolicy.plainFailure(
+                                "expired-blob", null));
+                        if (downloadBubble != null)
+                            downloadBubble.poke("failed");
                     }
                     return;
                 }
                 if (url.startsWith("https://") || url.startsWith("http://")) {
-                    Downloads.convertToHttp(this, pid, url, userAgent);
+                    if (profileMode())
+                        Downloads.convertToHttpProfile(this, pid, url,
+                            userAgent, EngineProfiles.cookieFor(
+                                this, slotNumber(), url));
+                    else
+                        Downloads.convertToHttp(this, pid, url, userAgent);
+                    if (downloadBubble != null)
+                        downloadBubble.poke("redispatch");
                     return;
                 }
             }
@@ -1006,46 +1990,83 @@ public abstract class BaseSlotActivity extends Activity {
     private void startDownload(String url, String userAgent,
                                String contentDisposition, String mimeType,
                                long len, String nameHint, String altUrl) {
-        if (url == null || url.isEmpty()) return;
-        // Dedupe: anchor.click wrapper + click listener + DownloadListener
-        // can all fire for one tap.
-        String key = url.hashCode() + "|" + nameHint;
-        long now = System.currentTimeMillis();
-        if (key.equals(lastDownloadKey) && now - lastDownloadAt < 2500) {
-            Diagnostics.log("download duplicate ignored slot" + slotNumber());
+        // v51: EVERY tap shows something within ~500ms. Bubble
+        // first (pending state), then entry; no silent returns.
+        long tapAt = System.currentTimeMillis();
+        lastDownloadStartedAt = tapAt;
+        tapWatchdogGen++;
+        if (downloadBubble != null) downloadBubble.pokePending(nameHint);
+        String route = DownloadPolicy.route(url, profileMode());
+        Diagnostics.log(DownloadPolicy.stageLine(slotNumber(),
+            DownloadPolicy.STAGE_TAP, DownloadPolicy.schemeOf(url),
+            nameHint, route));
+        if (DownloadPolicy.ROUTE_FAIL.equals(route)) {
+            Downloads.Entry e = Downloads.failNow(this, slotNumber(),
+                DownloadPolicy.schemeOf(url), nameHint,
+                DownloadPolicy.failReason(url));
+            if (downloadBubble != null) downloadBubble.poke("failed-start");
+            TopToast.show(this, "Download failed: " + e.error, true);
             return;
         }
-        lastDownloadKey = key; lastDownloadAt = now;
+        // Dedupe: anchor.click wrapper + click listener +
+        // DownloadListener can all fire for one tap. Duplicate
+        // still SHOWS the existing download, never silent.
+        String key = DownloadPolicy.dedupeKey(slotNumber(), url, nameHint);
+        if (DownloadPolicy.DEDUPE_SHOW_EXISTING.equals(
+                DownloadPolicy.dedupeDecision(key, lastDownloadKey,
+                    lastDownloadAt, tapAt))) {
+            Diagnostics.log(DownloadPolicy.stageLine(slotNumber(),
+                DownloadPolicy.STAGE_QUEUED,
+                DownloadPolicy.schemeOf(url), nameHint, "duplicate"));
+            if (downloadBubble != null) downloadBubble.poke("duplicate");
+            return;
+        }
+        lastDownloadKey = key; lastDownloadAt = tapAt;
         try {
             Downloads.Entry e;
-            if (url.startsWith("https://") || url.startsWith("http://")) {
+            if (DownloadPolicy.ROUTE_HTTPS_PROFILE.equals(route)) {
+                // v51 root fix: profile downloads must carry THIS
+                // agent profile's cookies. startHttpProfile existed
+                // since v47 but was never called; the shared
+                // CookieManager jar is a different identity and
+                // authenticated files 401'd / saved a login page.
+                String cookie = EngineProfiles.cookieFor(
+                    this, slotNumber(), url);
+                e = Downloads.startHttpProfile(this, slotNumber(), url,
+                    userAgent, contentDisposition, mimeType, len,
+                    nameHint, cookie);
+            } else if (DownloadPolicy.ROUTE_HTTPS_LEGACY.equals(route)) {
                 e = Downloads.startHttp(this, slotNumber(), url, userAgent,
                     contentDisposition, mimeType, len, nameHint);
-            } else if (url.startsWith("blob:")) {
+            } else if (DownloadPolicy.ROUTE_BLOB.equals(route)) {
                 e = Downloads.startBlob(this, slotNumber(), nameHint, mimeType);
                 blobDownloads.put(e.id, new String[]{url,
                     nameHint == null ? "" : nameHint,
                     mimeType == null ? "" : mimeType,
                     altUrl == null ? "" : altUrl});
                 fetchBlobInPage(e.id, url);
-            } else if (url.startsWith("data:")) {
+            } else {
                 e = Downloads.startData(this, slotNumber(), url, nameHint,
                     mimeType);
-            } else {
-                String scheme = url.contains(":")
-                    ? url.substring(0, url.indexOf(':')) : "unknown";
-                e = Downloads.failNow(this, slotNumber(), scheme, nameHint,
-                    "unsupported link type");
-                // v24: no download toast — bubble shows the failure.
-                if (downloadBubble != null) downloadBubble.poke("failed-start");
-                return;
             }
+            Diagnostics.log(DownloadPolicy.stageLine(slotNumber(),
+                DownloadPolicy.STAGE_QUEUED, e.scheme, e.name,
+                "feedbackMs=" + (System.currentTimeMillis() - tapAt)));
             if (downloadBubble != null) downloadBubble.poke("start");
-            // v24: no download toast — floating bubble covers it.
         } catch (Throwable t) {
-            Diagnostics.log("download start failed slot" + slotNumber()
-                + ": " + t);
+            Diagnostics.log(DownloadPolicy.stageLine(slotNumber(),
+                DownloadPolicy.STAGE_FAILED,
+                DownloadPolicy.schemeOf(url), nameHint,
+                "start-exception"));
+            try {
+                Downloads.failNow(this, slotNumber(),
+                    DownloadPolicy.schemeOf(url), nameHint,
+                    DownloadPolicy.plainFailure("storage", null));
+            } catch (Throwable ignored) { }
             if (downloadBubble != null) downloadBubble.poke("failed-start");
+            TopToast.show(this,
+                "Download could not start — tap Retry in Downloads",
+                true);
         }
     }
 
@@ -1182,113 +2203,438 @@ public abstract class BaseSlotActivity extends Activity {
                 || alt.startsWith("http://"))) {
             String ua = web == null ? null
                 : web.getSettings().getUserAgentString();
-            if (Downloads.convertToHttp(this, id, alt, ua)) return;
+            boolean converted = profileMode()
+                ? Downloads.convertToHttpProfile(this, id, alt, ua,
+                    EngineProfiles.cookieFor(this, slotNumber(), alt))
+                : Downloads.convertToHttp(this, id, alt, ua);
+            if (converted) {
+                if (downloadBubble != null)
+                    downloadBubble.poke("alt-https");
+                return;
+            }
         }
         Downloads.blobFail(this, id,
-            "Failed to fetch — tap the file in chat again");
+            DownloadPolicy.plainFailure("expired-blob", null));
+        if (downloadBubble != null) downloadBubble.poke("failed");
     }
 
-    /** v19 early hook: capture Blobs at createObjectURL, delay revoke,
-     *  capture file-link taps (incl. programmatic anchor clicks and
-     *  same-origin iframes). Idempotent; safe to inject repeatedly. */
+    /** v52 download tap capture hook. v51 hook only saw <a href>
+     *  clicks; a Muse file card (button/div, async fetch -> blob)
+     *  fired NO native code at all. Now: capture-phase click on
+     *  ANY element classified by TapCapture rules, window.open
+     *  interception for file URLs, anchor.click() suppression
+     *  even when appended to the document, blob-created
+     *  auto-request after a file tap, form-submit capture, and
+     *  a console fallback if the bridge is dead. Idempotent and
+     *  upgrade-safe: a v51 hook already in a warm page gets the
+     *  v52 layer added on top (store preserved). */
     private void injectDownloadHook() {
         if (web == null || destroyed) return;
-        // v37: only muse.ai pages get the hook (and bridge shim);
-        // external/auth pages must not capture blobs or call in.
         if (!isMuseUrl(web.getUrl())) return;
         injectBridgeShim();
         String js = "(function(){"
-            + "if(window.__znodeDlHook){try{window.__znodeDlHook.frames();}catch(e){}return;}"
-            + "var store=new Map();"
-            + "var H={store:store,last:null,bypassUntil:0};"
-            + "window.__znodeDlHook=H;"
-            + "function log(m){try{ZnodeBridge.onDownloadLog(String(m));}catch(e){}}"
+            + "var H=window.__znodeDlHook;"
+            + "if(H&&H.v52){try{H.frames();}catch(e){}"
+            + " try{ZnodeBridge.onDownloadLog('hook v52 ready');}"
+            + " catch(e){console.warn('ZNODE_DL_READY');}return;}"
+            + "var store=(H&&H.store)?H.store:new Map();"
+            + "if(!H){H={store:store,last:null,bypassUntil:0};"
+            + " window.__znodeDlHook=H;}"
+            + "H.v52=1;H.pendingTap=null;H.lastRequestAt=0;"
+            + "function log(m){try{ZnodeBridge.onDownloadLog(String(m));}"
+            + " catch(e){}}"
+            + "function bridgeOk(){return !!(window.ZnodeBridge"
+            + " &&ZnodeBridge.requestDownload2"
+            + " &&window.ZnodeBridgeNative);}"
             + "function altOf(a){"
-            + " var attrs=['data-download-url','data-url','data-href','data-file-url','data-src'];"
-            + " for(var i=0;i<attrs.length;i++){var v=a.getAttribute&&a.getAttribute(attrs[i]);"
+            + " var attrs=['data-download-url','data-url','data-href',"
+            + "'data-file-url','data-src'];"
+            + " for(var i=0;i<attrs.length;i++){"
+            + "  var v=a.getAttribute&&a.getAttribute(attrs[i]);"
             + "  if(v&&/^https?:/.test(v))return v;}"
             + " var p=a.closest?a.closest('[data-download-url]'):null;"
             + " if(p){var v2=p.getAttribute('data-download-url');"
             + "  if(v2&&/^https?:/.test(v2))return v2;}"
             + " return '';}"
+            + "var EXT=/\\.(apk|zip|rar|7z|pdf|png|jpe?g|gif|webp|mp4|mp3|wav|docx?|xlsx?|pptx?|txt|md|csv|json|epub|bin|dmg|exe|tar|gz)(\\?|#|$)/i;"
+            + "var FNAME=/[\\w][\\w .()\\-]{0,80}?\\.(apk|zip|rar|7z|pdf|png|jpe?g|gif|webp|mp4|mp3|wav|docx?|xlsx?|pptx?|txt|md|csv|json|epub|bin|dmg|exe|tar|gz)\\b/i;"
             + "function isDl(a){"
             + " if(!a||!a.href)return false;"
             + " var href=a.href;"
             + " return a.hasAttribute('download')"
-            + "  ||href.indexOf('blob:')===0||href.indexOf('data:')===0"
-            + "  ||/\\.(apk|zip|pdf|png|jpe?g|gif|webp|mp4|mp3|docx?|xlsx?|pptx?|txt|md|csv|json|html?)(\\?|#|$)/i.test(href);}"
-            + "function request(a,via){"
-            + " var href=a.href;"
+            + "  ||href.indexOf('blob:')===0"
+            + "  ||href.indexOf('data:')===0||EXT.test(href);}"
+            + "function requestHref(href,name,mime,alt,via){"
+            + " H.lastRequestAt=Date.now();"
             + " var rec=store.get(href);"
-            + " H.last={a:a,href:href,t:Date.now()};"
-            + " log('tap via='+via+' scheme='+(href.split(':')[0]||'?')"
-            + "  +' stored='+(rec?('size='+rec.blob.size+' ageMs='"
-            + "   +(Date.now()-rec.t)):'miss')"
-            + "  +' alt='+(altOf(a)?'https':'none'));"
-            + " ZnodeBridge.requestDownload2(href,"
-            + "  a.getAttribute('download')||'',a.type||'',altOf(a));}"
+            + " log('tap via='+via+' scheme='"
+            + "  +(href.split(':')[0]||'?')"
+            + "  +' stored='+(rec?('size='+rec.blob.size"
+            + "   +' ageMs='+(Date.now()-rec.t)):'miss')"
+            + "  +' alt='+(alt?'https':'none'));"
+            + " try{if(!bridgeOk())return false;"
+            + "  return ZnodeBridge.requestDownload2(href,"
+            + "   name||'',mime||'',alt||'')!==false;}"
+            + " catch(e){return false;}}"
+            + "function request(a,via){"
+            + " H.last={a:a,href:a.href,t:Date.now()};"
+            + " return requestHref(a.href,"
+            + "  a.getAttribute('download')||'',a.type||'',"
+            + "  altOf(a),via);}"
+            + "function tapSignal(info){"
+            + " H.pendingTap={t:Date.now(),name:info.name||''};"
+            + " try{if(window.ZnodeBridge&&ZnodeBridge.onDownloadTap){"
+            + "   ZnodeBridge.onDownloadTap(JSON.stringify(info));"
+            + "   return;}}catch(e){}"
+            + " console.warn('ZNODE_DL_TAP '+(info.via||'click')"
+            + "  +' '+(info.tag||''));}"
+            + "function classifyTap(ev){"
+            + " var el=ev.target,depth=0,anchor=null,inter=false,"
+            + "  tag='',role='',aria='',title='',text='';"
+            + " while(el&&depth<7){"
+            + "  var t=(el.tagName||'').toLowerCase();"
+            + "  if(!anchor&&t==='a'&&el.href)anchor=el;"
+            + "  var r=el.getAttribute?el.getAttribute('role'):'';"
+            + "  if(t==='button'||t==='a'||r==='button'||r==='link'"
+            + "   ||(el.hasAttribute&&el.hasAttribute('tabindex')))"
+            + "   inter=true;"
+            + "  try{if(!inter&&el.ownerDocument"
+            + "   &&el.ownerDocument.defaultView"
+            + "   .getComputedStyle(el).cursor==='pointer')"
+            + "   inter=true;}catch(e){}"
+            + "  if(depth<3){"
+            + "   if(!tag&&t)tag=t;"
+            + "   if(!role&&r)role=r;"
+            + "   if(!aria&&el.getAttribute)"
+            + "    aria=el.getAttribute('aria-label')||'';"
+            + "   if(!title&&el.getAttribute)"
+            + "    title=el.getAttribute('title')||'';"
+            + "   if(!text&&el.textContent)"
+            + "    text=el.textContent.trim().slice(0,160);}"
+            + "  el=el.parentElement;depth++;}"
+            + " var href=anchor?anchor.href:'';"
+            + " var dl=anchor?anchor.hasAttribute('download'):false;"
+            + " var label=(aria+' '+title+' '+text);"
+            + " var dlWord=/download|save file|save as/i.test(aria)"
+            + "  ||/download|save file|save as/i.test(title);"
+            + " var verdict='ignore';"
+            + " if(anchor&&isDl(anchor))verdict='file-link';"
+            + " else if(dlWord)verdict='download-button';"
+            + " else if((inter||tag==='button'||role==='button')"
+            + "  &&FNAME.test(label))verdict='download-button';"
+            + " else if(tag==='button'&&/download/i.test(text))"
+            + "  verdict='download-button';"
+            + " var nm='';var m=label.match(FNAME);"
+            + " if(m)nm=m[0].replace(/^(download|save|open|file)\\s+/i,'');"
+            + " if(anchor&&anchor.getAttribute('download'))"
+            + "  nm=anchor.getAttribute('download');"
+            + " return {verdict:verdict,tag:tag,role:role,aria:aria,"
+            + "  title:title,text:text,href:href,download:dl,"
+            + "  interactive:inter,name:nm,anchor:anchor};}"
             + "function install(win,label){"
             + " try{"
-            + "  if(win.__znodeDlInstalled)return;"
-            + "  win.__znodeDlInstalled=1;"
-            + "  var U=win.URL;"
-            + "  var origCreate=U.createObjectURL.bind(U);"
-            + "  var origRevoke=U.revokeObjectURL.bind(U);"
-            + "  U.createObjectURL=function(obj){"
-            + "   var u=origCreate(obj);"
-            + "   try{if(obj&&typeof obj.size==='number'){"
-            + "    store.set(u,{blob:obj,t:Date.now(),revoked:false});"
-            + "    while(store.size>20){var k=store.keys().next().value;"
-            + "     var old=store.get(k);store.delete(k);"
-            + "     if(old&&old.revoked){try{origRevoke(k);}catch(e){}}}"
-            + "   }}catch(e){}"
-            + "   return u;};"
-            + "  U.revokeObjectURL=function(u){"
-            + "   var rec=store.get(u);"
-            + "   if(rec){rec.revoked=true;"
-            + "    setTimeout(function(){"
-            + "     if(store.get(u)===rec){store.delete(u);"
-            + "      try{origRevoke(u);}catch(e){}}},600000);"
-            + "    return;}"
-            + "   return origRevoke(u);};"
             + "  var doc=win.document;"
+            + "  if(!win.__znodeDlInstalled){"
+            + "   win.__znodeDlInstalled=1;"
+            + "   var U=win.URL;"
+            + "   var origCreate=U.createObjectURL.bind(U);"
+            + "   var origRevoke=U.revokeObjectURL.bind(U);"
+            + "   U.createObjectURL=function(obj){"
+            + "    var u=origCreate(obj);"
+            + "    try{if(obj&&typeof obj.size==='number'){"
+            + "     store.set(u,{blob:obj,t:Date.now(),"
+            + "      revoked:false});"
+            + "     while(store.size>20){"
+            + "      var k=store.keys().next().value;"
+            + "      var old=store.get(k);store.delete(k);"
+            + "      if(old&&old.revoked){"
+            + "       try{origRevoke(k);}catch(e){}}}"
+            + "     onBlobCreated(u,obj);"
+            + "    }}catch(e){}"
+            + "    return u;};"
+            + "   U.revokeObjectURL=function(u){"
+            + "    var rec=store.get(u);"
+            + "    if(rec){rec.revoked=true;"
+            + "     setTimeout(function(){"
+            + "      if(store.get(u)===rec){store.delete(u);"
+            + "       try{origRevoke(u);}catch(e){}}},600000);"
+            + "     return;}"
+            + "    return origRevoke(u);};"
+            + "  }"
+            + "  if(win.__znodeDlV52)return;"
+            + "  win.__znodeDlV52=1;"
             + "  doc.addEventListener('click',function(ev){"
             + "   if(Date.now()<H.bypassUntil)return;"
-            + "   var a=ev.target&&ev.target.closest"
-            + "    ?ev.target.closest('a'):null;"
-            + "   if(!isDl(a))return;"
-            + "   ev.preventDefault();ev.stopPropagation();"
-            + "   request(a,'click-'+label);"
+            + "   var c;try{c=classifyTap(ev);}catch(e){return;}"
+            + "   if(c.verdict==='ignore')return;"
+            + "   tapSignal({via:'click-'+label,tag:c.tag,"
+            + "    role:c.role,aria:c.aria,title:c.title,"
+            + "    text:c.text,href:c.href,download:c.download,"
+            + "    interactive:c.interactive,name:c.name});"
+            + "   if(c.verdict==='file-link'&&c.anchor){"
+            + "    if(request(c.anchor,'click-'+label)){"
+            + "     ev.preventDefault();ev.stopPropagation();}}"
             + "  },true);"
-            + "  var proto=win.HTMLAnchorElement&&win.HTMLAnchorElement.prototype;"
-            + "  if(proto&&proto.click&&!proto.__znodeWrapped){"
+            + "  doc.addEventListener('submit',function(ev){"
+            + "   try{var f=ev.target;"
+            + "    var act=f&&f.action?f.action:'';"
+            + "    if(act&&(act.indexOf('blob:')===0||EXT.test(act))){"
+            + "     tapSignal({via:'form-'+label,tag:'form',"
+            + "      href:act,name:'',interactive:true});"
+            + "     if(requestHref(act,'','','','form-'+label))"
+            + "      ev.preventDefault();}}catch(e){}"
+            + "  },true);"
+            + "  var proto=win.HTMLAnchorElement"
+            + "   &&win.HTMLAnchorElement.prototype;"
+            + "  if(proto&&proto.click&&!proto.__znodeV52){"
             + "   var origClick=proto.click;"
             + "   proto.click=function(){"
-            + "    try{if(isDl(this)&&!doc.contains(this)"
-            + "      &&Date.now()>=H.bypassUntil){request(this,'prog-click');}}"
-            + "    catch(e){}"
+            + "    try{if(isDl(this)"
+            + "      &&Date.now()>=H.bypassUntil){"
+            + "     tapSignal({via:'prog-click',tag:'a',"
+            + "      href:this.href,"
+            + "      download:this.hasAttribute('download'),"
+            + "      interactive:true,"
+            + "      name:this.getAttribute('download')||''});"
+            + "     if(request(this,'prog-click'))return;"
+            + "    }}catch(e){}"
             + "    return origClick.apply(this,arguments);};"
-            + "   proto.__znodeWrapped=1;}"
-            + "  log('hook installed '+label+' origin='"
-            + "   +((win.location&&win.location.origin)||'?'));"
-            + " }catch(e){log('hook fail '+label+' '"
+            + "   proto.__znodeV52=1;}"
+            + "  var origOpen=win.open;"
+            + "  if(origOpen&&!win.__znodeOpenV52){"
+            + "   win.__znodeOpenV52=1;"
+            + "   win.open=function(url){"
+            + "    try{var u=url?String(url):'';"
+            + "     if(u&&(u.indexOf('blob:')===0"
+            + "       ||u.indexOf('data:')===0||EXT.test(u))){"
+            + "      tapSignal({via:'window-open',tag:'',href:u,"
+            + "       name:'',interactive:true});"
+            + "      if(requestHref(u,'','','','window-open'))"
+            + "       return {closed:false,focus:function(){},"
+            + "        close:function(){},"
+            + "        location:{href:''}};"
+            + "     }}catch(e){}"
+            + "    return origOpen.apply(win,arguments);};}"
+            + "  log('hook v52 installed '+label+' origin='"
+            + "   +((win.location&&win.location.origin)||'?')"
+            + "   +' bridge='+(bridgeOk()?'present':'missing'));"
+            + " }catch(e){log('hook v52 fail '+label+' '"
             + "  +(e&&e.name||'')+':'+(e&&e.message||e));}}"
-            + "H.frames=function(){"
+            + "function onBlobCreated(u,obj){"
+            + " var pt=H.pendingTap;"
+            + " if(!pt||Date.now()-pt.t>20000)return;"
+            + " var type=(obj.type||'').toLowerCase();"
+            + " var fileType=/package-archive|zip|octet-stream|pdf"
+            + "|x-rar|7z|epub|msword|officedocument/.test(type);"
+            + " if(!fileType&&!FNAME.test(pt.name||''))return;"
+            + " log('blob-created after tap type='+(type||'?')"
+            + "  +' size='+obj.size);"
+            + " var tapT=pt.t,name=pt.name||'';"
+            + " setTimeout(function(){"
+            + "  if(H.lastRequestAt>=tapT)return;"
+            + "  tapSignal({via:'blob-created',tag:'',href:u,"
+            + "   name:name,interactive:true});"
+            + "  requestHref(u,name,type,'','blob-created');"
+            + " },2500);}"
+            + "H.scans=0;"
+            + "H.frames=function(){H.scans++;"
             + " var fs=document.querySelectorAll('iframe');"
-            + " for(var i=0;i<fs.length;i++){"
-            + "  try{var w=fs[i].contentWindow;"
+            + " for(var i=0;i<fs.length;i++){var f=fs[i];"
+            + "  try{var w=f.contentWindow;"
             + "   if(w&&w.document)install(w,'frame'+i);}"
-            + "  catch(e){log('frame'+i+' cross-origin skip');}}};"
+            + "  catch(e){if(!(f.dataset&&f.dataset.znodeFrame)){"
+            + "   if(f.dataset)f.dataset.znodeFrame='cross';"
+            + "   log('frame'+i+' cross-origin skip');}}}};"
             + "install(window,'main');"
             + "H.frames();"
-            + "setInterval(function(){H.frames();},4000);"
+            + "var iv=4000;(function tick(){"
+            + " setTimeout(function(){H.frames();"
+            + "  iv=H.scans<3?4000:(H.scans<8?15000:30000);tick();},iv);"
+            + "})();"
+            + "try{if(bridgeOk())"
+            + " ZnodeBridge.onDownloadLog('hook v52 ready');"
+            + " else console.warn('ZNODE_DL_READY bridge-missing');}"
+            + "catch(e){console.warn('ZNODE_DL_READY');}"
             + "})();";
         try { web.evaluateJavascript(js, null); }
         catch (Exception ignored) { }
+        probeDownloadHook();
+    }
+
+    /** v52: verify hook+bridge actually live in the page and log
+     *  "bridge download ready". Re-injects once if missing (warm
+     *  adopt / SPA reload can leave a page with neither). */
+    private void probeDownloadHook() {
+        if (web == null || destroyed) return;
+        long now = System.currentTimeMillis();
+        if (now - hookProbeAt < 3000L) return;
+        hookProbeAt = now;
+        try {
+            web.evaluateJavascript(
+                "(function(){var h=window.__znodeDlHook;"
+                + "return JSON.stringify({hook:h?(h.v52?'v52':'old')"
+                + ":'none',bridge:!!(window.ZnodeBridge"
+                + "&&window.ZnodeBridge.onDownloadTap),"
+                + "native:!!window.ZnodeBridgeNative});})()",
+                v -> {
+                    if (destroyed) return;
+                    String r = v == null ? "" : v;
+                    boolean ready = r.contains("v52")
+                        && r.contains("true");
+                    Diagnostics.log("bridge download ready slot"
+                        + slotNumber() + " mode="
+                        + (bridgeListenerMode ? "listener"
+                            : "token-fallback")
+                        + " probe=" + r.replace("\\", "")
+                            .replace("\"{", "{")
+                            .replace("}\"", "}"));
+                    if (!ready && isMuseUrl(web == null ? null
+                            : web.getUrl())) {
+                        injectBridgeShim();
+                        // Force re-inject past the probe throttle.
+                        hookProbeAt = 0L;
+                        handler.postDelayed(
+                            () -> injectDownloadHook(), 600);
+                    }
+                });
+        } catch (Throwable ignored) { }
+    }
+
+    /** v52 native signal from DownloadListener / nav / popup:
+     *  immediate bubble + log, watchdog disarmed by startDownload. */
+    private void noteDownloadSignal(String via, String url,
+            String name) {
+        Diagnostics.log(TapCapture.stageLine(slotNumber(), via,
+            "", DownloadPolicy.schemeOf(url),
+            TapCapture.extOf(url), name == null ? "" : name,
+            TapCapture.FILE_LINK));
+        if (downloadBubble != null) downloadBubble.pokePending(name);
+    }
+
+    /** v52: a classified file/download tap reached native.
+     *  Feedback NOW (toast + bubble), watchdog fallback ladder
+     *  if Muse never hands over the file. */
+    private void onDownloadTapDetected(String via, String tag,
+            String role, String aria, String title, String text,
+            String href, boolean downloadAttr,
+            boolean interactive) {
+        String verdict = TapCapture.classify(tag, role, aria,
+            title, text, href, downloadAttr, interactive);
+        if (TapCapture.IGNORE.equals(verdict)
+                && !"console-fallback".equals(via)) {
+            Diagnostics.log(TapCapture.stageLine(slotNumber(),
+                via, tag, DownloadPolicy.schemeOf(href),
+                TapCapture.extOf(href), aria + title, verdict));
+            return;
+        }
+        String name = TapCapture.fileNameOf(
+            (aria == null ? "" : aria) + " "
+            + (title == null ? "" : title) + " "
+            + (text == null ? "" : text));
+        if (name.isEmpty()) name = TapCapture.fileNameOf(href);
+        Diagnostics.log(TapCapture.stageLine(slotNumber(), via,
+            tag, DownloadPolicy.schemeOf(href),
+            TapCapture.extOf(name.isEmpty() ? href : name),
+            (aria == null ? "" : aria) + (title == null ? ""
+                : title), verdict));
+        long now = System.currentTimeMillis();
+        pendingTapAt = now;
+        pendingTapName = name;
+        pendingTapHttps = href != null
+            && (href.startsWith("https://")
+                || href.startsWith("http://"))
+            && DownloadPolicy.looksLikeFileUrl(href) ? href : "";
+        if (downloadBubble != null)
+            downloadBubble.pokePending(name.isEmpty() ? null : name);
+        if (now - lastTapToastAt > 2500L) {
+            lastTapToastAt = now;
+            TopToast.show(this, "Download tap detected"
+                + (name.isEmpty() ? "" : ": " + name)
+                + " — preparing…");
+        }
+        final int gen = ++tapWatchdogGen;
+        final long tapAt = now;
+        handler.postDelayed(() -> {
+            if (destroyed || gen != tapWatchdogGen) return;
+            String action = TapCapture.fallbackAction(tapAt,
+                lastDownloadStartedAt,
+                !pendingTapHttps.isEmpty(),
+                System.currentTimeMillis());
+            if (TapCapture.FALLBACK_WAIT.equals(action)) return;
+            showDownloadFallbackDialog(action);
+        }, TapCapture.WATCHDOG_MS + 300L);
+    }
+
+    /** Fallback ladder: blob hook -> https profile -> browser /
+     *  copy link -> plain retry. Reached only when a detected
+     *  tap produced no download within the watchdog window. */
+    private void showDownloadFallbackDialog(String action) {
+        if (destroyed || isFinishing()) return;
+        String name = pendingTapName;
+        Diagnostics.log(TapCapture.stageLine(slotNumber(),
+            "watchdog", "", pendingTapHttps.isEmpty() ? ""
+                : "https", TapCapture.extOf(name), name, action));
+        try {
+            Downloads.failNow(this, slotNumber(),
+                pendingTapHttps.isEmpty() ? "tap" : "https",
+                name.isEmpty() ? null : name,
+                "Muse did not hand the file to znode — tap the "
+                + "file in chat again");
+        } catch (Throwable ignored) { }
+        if (downloadBubble != null) downloadBubble.poke("failed");
+        Ui.builder(this)
+            .setTitle("Download didn't start")
+            .setMessage("znode saw your tap"
+                + (name.isEmpty() ? "" : " on " + name)
+                + ", but Muse did not hand over the file. "
+                + "Tap the file in chat again — if it keeps "
+                + "happening, share the diagnostics log "
+                + "(Settings → Developer).")
+            .setPositiveButton("Tap file again", (d, w) ->
+                TopToast.show(this,
+                    "Tap the file in chat again", true))
+            .setNeutralButton(pendingTapHttps.isEmpty()
+                ? "Copy diagnostics hint" : "Open in browser",
+                (d, w) -> {
+                    if (!pendingTapHttps.isEmpty()) {
+                        try {
+                            startActivity(new Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse(pendingTapHttps)));
+                        } catch (Throwable t) {
+                            copyTapLink();
+                        }
+                    } else {
+                        copyTapLink();
+                    }
+                })
+            .setNegativeButton("Close", null)
+            .show();
+    }
+
+    private void copyTapLink() {
+        try {
+            android.content.ClipboardManager cm =
+                (android.content.ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(
+                    android.content.ClipData.newPlainText(
+                        "znode download",
+                        pendingTapHttps.isEmpty()
+                            ? "znode: download tap detected but "
+                              + "no file handed over; see "
+                              + "Settings > Developer > Diagnostics"
+                            : pendingTapHttps));
+                TopToast.show(this, pendingTapHttps.isEmpty()
+                    ? "Hint copied" : "Link copied", true);
+            }
+        } catch (Throwable ignored) { }
     }
 
     private void recreateWebViewAfterCrash(boolean crashed) {
         if (destroyed) return;
+        WarmAgentCache.noteRendererGone(slotNumber());
         if (teamActive) {
             // Reply state is lost with the renderer; report honestly and
             // return to Team instead of polling a freshly loaded home page.
@@ -1323,8 +2669,33 @@ public abstract class BaseSlotActivity extends Activity {
                 web.destroy();
             }
         } catch (Exception ignored) { }
+        warmWebs.remove(slotNumber());
+        // Keep the poster (trim-style evict would clear it via
+        // evict(); renderer death is not a reset).
+        agentContentSeen = false;
         web = null;
+        long now = System.currentTimeMillis();
+        Long lastRecovery = rendererRecoveryAt.get(slotNumber());
+        if (!V50.rendererReloadAllowed(
+                lastRecovery == null ? 0 : lastRecovery, now)) {
+            // Second death inside a minute: stop reloading (no
+            // crash loop), plain state, login safe.
+            switchOutcome = V50.SWITCH_MISS;
+            hidePoster();
+            hideAgentLoading();
+            showError("This agent page crashed twice in a row, "
+                + "so znode stopped reloading it.\nYour login is "
+                + "safe \u2014 do not clear app data. Wait a "
+                + "minute, then tap Try again or go back.");
+            Diagnostics.log("renderer gone slot" + slotNumber()
+                + " code=recovery-budget-exhausted");
+            return;
+        }
+        rendererRecoveryAt.put(slotNumber(), now);
+        switchOutcome = V50.SWITCH_MISS;
         createWebView();
+        showPoster();
+        showAgentLoading("Loading Muse");
         web.loadUrl(restoreUrl());
         TopToast.show(this, crashed
             ? "This slot recovered from a crash and reloaded Muse. Login kept."
@@ -1349,7 +2720,10 @@ public abstract class BaseSlotActivity extends Activity {
     }
 
     private void resetSlotData() {
+        MuseWebEngine.invalidate(slotNumber());
         if (busyGuard()) return;
+        noParkOnDestroy = true;
+        WarmAgentCache.evict(slotNumber());
         String oldName = myName();
         // v30: reset used to wipe only cookies/site data. The
         // fetched identity, avatar, team links, usage and probe
@@ -1376,25 +2750,56 @@ public abstract class BaseSlotActivity extends Activity {
             ProbeStore.linkFile(this, slotNumber()).delete();
             ProbeStore.requestFile(this, slotNumber()).delete();
         } catch (Throwable ignored) { }
-        try {
-            CookieManager.getInstance().removeAllCookies(null);
-            CookieManager.getInstance().flush();
-            WebStorage.getInstance().deleteAllData();
+        if (profileMode()) {
+            // Main process: global cookie/WebStorage clears would
+            // wipe every other profile + legacy login. Delete only
+            // this agent's profile (also bumps generation, clears
+            // links/usage/restore URL).
+            try { EngineProfiles.resetProfile(this, slotNumber()); }
+            catch (Throwable ignored) { }
             if (web != null) {
-                web.clearCache(true);
-                web.clearHistory();
-                web.clearFormData();
+                try { web.clearHistory(); } catch (Throwable ignored) { }
             }
-        } catch (Exception ignored) { }
+        } else {
+            try {
+                CookieManager.getInstance().removeAllCookies(null);
+                CookieManager.getInstance().flush();
+                WebStorage.getInstance().deleteAllData();
+                if (web != null) {
+                    web.clearCache(true);
+                    web.clearHistory();
+                    web.clearFormData();
+                }
+            } catch (Exception ignored) { }
+        }
         Diagnostics.log("slot reset slot" + slotNumber()
             + " identity/links/usage cleared");
         TopToast.show(this, oldName + " reset. Log in again in this slot.", true);
-        handler.postDelayed(() -> closeSlotProcess(true), 1500);
+        if (profileMode())
+            handler.postDelayed(this::finish, 1500);
+        else
+            handler.postDelayed(() -> closeSlotProcess(true), 1500);
     }
 
     private void closeSlotProcess() { closeSlotProcess(false); }
 
     private void closeSlotProcess(boolean force) {
+        if (profileMode()) {
+            // Main process must never be killed / task removed.
+            // Close = free this agent's warm page (login kept).
+            if (!force && busyGuard()) return;
+            noParkOnDestroy = true;
+            WarmAgentCache.Entry e = warmWebs.remove(slotNumber());
+            if (e != null) WarmAgentCache.destroy(e);
+            WarmAgentCache.evict(slotNumber());
+            if (web != null) {
+                WarmAgentCache.detach(web);
+                try { web.destroy(); } catch (Throwable ignored) { }
+                web = null;
+            }
+            finish();
+            return;
+        }
         if (!force) {
             if (busyGuard()) return;
             if (usageNavActive) {
@@ -1437,21 +2842,53 @@ public abstract class BaseSlotActivity extends Activity {
     // ---------- Lifecycle / memory ----------
 
     @Override protected void onPause() {
-        Phase6.noteBackground();
+        Phase6.noteBackground(this);
+        if (Phase6.foregroundSlot() == slotNumber())
+            Phase6.setForegroundSlot(0);
+        activityResumed = false;
+        SilentUsage.clearForeground(this);
+        stopVisibleUsagePoll();
         super.onPause();
         if (web != null) saveRestorePoint(web.getUrl());
+        if (profileMode() && web != null && agentContentSeen)
+            WarmAgentCache.capturePoster(slotNumber(), web);
         handler.removeCallbacks(restorePoll);
         if (downloadBubble != null) downloadBubble.stop();
         CookieManager.getInstance().flush();
         if (web != null) {
             web.onPause();
-            web.pauseTimers();
+            // pauseTimers is process-global: in the main process it
+            // would freeze headless team/usage WebViews too.
+            if (!profileMode()) web.pauseTimers();
         }
     }
 
+    private String appliedThemeMode;
+    private float appliedFontScale = -1f;
+
     @Override protected void onResume() {
         super.onResume();
+        // Warm slot after a theme/font change in Main: rebuild
+        // with the new palette instead of showing stale colours.
+        String resolved = Phase6.resolvedTheme(this);
+        float font = Phase6.fontScale(this);
+        if (appliedThemeMode == null) {
+            appliedThemeMode = resolved;
+            appliedFontScale = font;
+        } else if (!resolved.equals(appliedThemeMode)
+                || Math.abs(font - appliedFontScale) > 0.01f) {
+            appliedThemeMode = resolved;
+            appliedFontScale = font;
+            Phase6.applyTheme(this);
+            recreate();
+            return;
+        }
         Phase6.maybeLock(this);
+        activityResumed = true;
+        Phase6.setForegroundSlot(slotNumber());
+        startVisibleUsagePoll();
+        if (guidedUsageActive) scheduleGuidedPoll();
+        SilentUsage.setForeground(this);
         if (downloadBubble != null) downloadBubble.start();
         handler.removeCallbacks(restorePoll);
         handler.postDelayed(restorePoll, 3000);
@@ -1466,18 +2903,58 @@ public abstract class BaseSlotActivity extends Activity {
                 identityAttempts = 0;
             }
             handler.postDelayed(() -> grabIdentityFromPage(), 1500);
+            injectBridgeShim();
             scheduleUsageScrape(2500, false);
+            scheduleVisibleUsageScrape(2500);
+            // Returning to the agent: re-warm the other agent
+            // right away if trim/process death took it.
+            if (profileMode() && agentContentSeen)
+                schedulePreloadOther();
         }
     }
 
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
+        if (profileMode()) {
+            // v50: only severe pressure drops non-visible warm
+            // pages. UI-hidden/background/moderate keep them —
+            // v49 dropped them on merely leaving the screen
+            // (level>=RUNNING_LOW also matches UI_HIDDEN=20 and
+            // BACKGROUND=40), which was fast -> loads -> fast.
+            boolean dropped = WarmAgentCache.trimForLevel(level,
+                false, slotNumber());
+            if (dropped) dropNonVisibleWarm();
+            Diagnostics.log("warm-cache trim level=" + level
+                + " dropped=" + dropped + " "
+                + WarmAgentCache.stats());
+        }
         if (web == null) return;
         // v45: thresholds extracted to Phase7.lowRamAction
         // (fixture-tested); cache clear keeps logins.
         int action = Phase7.lowRamAction(level);
         if ((action & 1) != 0) web.clearCache(false);
         if ((action & 2) != 0) web.freeMemory();
+    }
+
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        if (profileMode()) {
+            WarmAgentCache.trimForLevel(V50.TRIM_COMPLETE, true,
+                slotNumber());
+            dropNonVisibleWarm();
+            Diagnostics.log("warm-cache low-memory dropped "
+                + WarmAgentCache.stats());
+        }
+    }
+
+    private void dropNonVisibleWarm() {
+        java.util.List<Integer> slots =
+            new java.util.ArrayList<>(warmWebs.keySet());
+        for (int s : slots) {
+            if (s == slotNumber()) continue;
+            WarmAgentCache.Entry e = warmWebs.remove(s);
+            if (e != null) WarmAgentCache.destroy(e);
+        }
     }
 
     @Override protected void onSaveInstanceState(Bundle outState) {
@@ -1488,6 +2965,9 @@ public abstract class BaseSlotActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        SilentUsage.clearForeground(this);
+        stopVisibleUsagePoll();
+        cancelGuidedUsageCapture(false);
         if (probeActive) {
             probeActive = false;
             try {
@@ -1528,6 +3008,19 @@ public abstract class BaseSlotActivity extends Activity {
         destroyed = true;
         if (downloadBubble != null) downloadBubble.stop();
         handler.removeCallbacksAndMessages(null);
+        if (profileMode() && !noParkOnDestroy) {
+            // Park warm WebViews for instant reopen instead of
+            // destroying them. Reset/close set noParkOnDestroy.
+            if (web != null && agentContentSeen)
+                WarmAgentCache.capturePoster(slotNumber(), web);
+            rememberCurrentEntry();
+            for (WarmAgentCache.Entry e
+                    : new java.util.ArrayList<>(warmWebs.values())) {
+                WarmAgentCache.park(this, e);
+            }
+            warmWebs.clear();
+            web = null;
+        }
         for (WebView pv : popupWebViews) {
             try { pv.stopLoading(); pv.destroy(); }
             catch (Throwable ignored) { }
@@ -1596,8 +3089,17 @@ public abstract class BaseSlotActivity extends Activity {
     // once identity is complete (name + strong pic, refreshed <=6h).
     private int identityAttempts = 0;
     private long lastIdentityAttemptAt = 0L;
+    // v49: identity budget survives warm switches / reopen, so a
+    // complete-ish identity is not re-grabbed every J1/F2 tap.
+    private static final long[] identityLastBySlot =
+        new long[SlotStore.SLOT_COUNT + 1];
     private int regionFailures = 0;
     private static final int MAX_IDENTITY_ATTEMPTS = 8;
+    // v51: identity log dedupe by signature (candidate counts in
+    // diag made every line unique, defeating Diagnostics dedupe
+    // and flooding the log on every navigation).
+    private static final java.util.Map<Integer, String>
+        identityLogSig = new java.util.concurrent.ConcurrentHashMap<>();
     private static final long MIN_IDENTITY_INTERVAL_MS = 4000L;
 
     /** Name fetched + a strong (video/canvas) pic captured within 6h:
@@ -1665,12 +3167,44 @@ public abstract class BaseSlotActivity extends Activity {
      *  Residual: script already running on muse.ai can call the
      *  shim methods (same trust as before); touch-arming (3s) and
      *  one-shot identity arming still gate the sensitive ones. */
-    private void installBridge() {
-        AvatarBridge bridge = new AvatarBridge();
+    // v52 bridge registry: a warm-adopted WebView ALREADY has a
+    // web-message listener bound to the previous activity's
+    // bridge. Re-registering throws ("bridge listener failed"
+    // in the v51 phone log), the token-fallback interface then
+    // shadows/conflicts, and taps dispatch into a dead activity
+    // = nothing showing. Fix: register ONCE per WebView, keep a
+    // mutable holder, rebind holder.current on every adopt.
+    private static final class BridgeHolder {
+        volatile AvatarBridge current;
+        boolean listenerMode;
+        volatile int slot;
+    }
+    private static final java.util.Map<WebView, BridgeHolder>
+        BRIDGE_REGISTRY = java.util.Collections.synchronizedMap(
+            new java.util.WeakHashMap<>());
+
+    /** Register the native bridge object on a WebView BEFORE
+     *  its first load (preload/rewarm), with no current owner
+     *  yet. Adopt rebinds holder.current to the live activity.
+     *  Without this, the loaded document has no
+     *  window.ZnodeBridgeNative and every shim send throws. */
+    static void preRegisterBridge(WebView w, int slot) {
+        if (w == null || BRIDGE_REGISTRY.containsKey(w)) return;
+        BridgeHolder holder = new BridgeHolder();
+        holder.current = null;
+        holder.slot = slot;
+        registerBridge(w, holder, slot);
+        Diagnostics.log("bridge pre-register slot" + slot
+            + " mode=" + (holder.listenerMode ? "listener"
+                : "token-fallback"));
+    }
+
+    private static boolean registerBridge(WebView w,
+            BridgeHolder holder, int slotForLog) {
         try {
             if (WebViewFeature.isFeatureSupported(
                     WebViewFeature.WEB_MESSAGE_LISTENER)) {
-                WebViewCompat.addWebMessageListener(web,
+                WebViewCompat.addWebMessageListener(w,
                     "ZnodeBridgeNative",
                     java.util.Collections.singleton(
                         "https://muse.ai"),
@@ -1678,34 +3212,63 @@ public abstract class BaseSlotActivity extends Activity {
                             replyProxy) -> {
                         String origin = sourceOrigin == null ? ""
                             : sourceOrigin.toString();
+                        AvatarBridge cur = holder.current;
                         if (!"https://muse.ai".equals(origin)) {
                             Diagnostics.log("bridge rejected slot"
-                                + slotNumber()
+                                + (cur == null ? slotForLog
+                                    : cur.ownerSlot())
                                 + " code=bridge-origin");
                             return;
                         }
-                        bridge.dispatch(message.getData());
+                        if (cur != null)
+                            cur.dispatch(message.getData());
+                        else Diagnostics.log(
+                            "bridge no-owner slot" + slotForLog
+                            + " code=bridge-no-owner");
                     });
-                bridgeListenerMode = true;
-                Diagnostics.log("bridge mode=web-message-listener slot"
-                    + slotNumber());
-                return;
+                holder.listenerMode = true;
+                BRIDGE_REGISTRY.put(w, holder);
+                return true;
             }
         } catch (Throwable t) {
             Diagnostics.log("bridge listener failed slot"
-                + slotNumber() + " code=bridge-listener-failed");
+                + slotForLog + " code=bridge-listener-failed");
         }
-        // Token-guarded fallback: single entry point, token checked
-        // inside dispatch before any method runs.
-        web.addJavascriptInterface(new Object() {
+        w.addJavascriptInterface(new Object() {
             @JavascriptInterface
             public void postMessage(String json) {
-                bridge.dispatch(json);
+                AvatarBridge cur = holder.current;
+                if (cur != null) cur.dispatch(json);
             }
         }, "ZnodeBridgeNative");
-        bridgeListenerMode = false;
-        Diagnostics.log("bridge mode=token-fallback slot"
-            + slotNumber());
+        holder.listenerMode = false;
+        BRIDGE_REGISTRY.put(w, holder);
+        return false;
+    }
+
+    private void installBridge() {
+        AvatarBridge bridge = new AvatarBridge(slotNumber(),
+            profileMode()
+                ? EngineProfiles.generation(this, slotNumber()) : 0L);
+        BridgeHolder existing = BRIDGE_REGISTRY.get(web);
+        if (existing != null) {
+            existing.current = bridge;
+            existing.slot = slotNumber();
+            bridgeListenerMode = existing.listenerMode;
+            Diagnostics.log("bridge rebind slot" + slotNumber()
+                + " mode=" + (bridgeListenerMode ? "listener"
+                    : "token-fallback")
+                + " code=bridge-rebind");
+            return;
+        }
+        BridgeHolder holder = new BridgeHolder();
+        holder.current = bridge;
+        holder.slot = slotNumber();
+        bridgeListenerMode = registerBridge(web, holder,
+            slotNumber());
+        Diagnostics.log("bridge mode="
+            + (bridgeListenerMode ? "web-message-listener"
+                : "token-fallback") + " slot" + slotNumber());
     }
 
     /** Inject window.ZnodeBridge shim. Call ONLY on muse.ai pages;
@@ -1714,43 +3277,76 @@ public abstract class BaseSlotActivity extends Activity {
     private void injectBridgeShim() {
         if (web == null || destroyed) return;
         if (!isMuseUrl(web.getUrl())) return;
-        String js = "(function(){"
-            + "if(location.protocol!=='https:'"
-            + "||location.hostname!=='muse.ai')return;"
-            + "if(window.ZnodeBridge&&window.ZnodeBridge.__znode)return;"
-            + "var T=" + JSONObject.quote(bridgeToken) + ";"
-            + "function send(m,args){try{"
-            + "window.ZnodeBridgeNative.postMessage("
-            + "JSON.stringify({t:T,m:m,a:args}));}catch(e){}}"
-            + "var B={__znode:1};"
-            + "['onAnimChunk','onIdentity','onAvatar','requestDownload',"
-            + "'requestDownload2','onDownloadLayer','onDownloadLog',"
-            + "'onDownloadLayersFailed','onDownloadChunk',"
-            + "'onDownloadDone','onDownloadFail'].forEach(function(m){"
-            + "B[m]=function(){send(m,[].slice.call(arguments));};});"
-            + "window.ZnodeBridge=B;"
-            + "})();";
+        String js = BridgeHookBuilders.bridgeShimJs(bridgeToken);
         try { web.evaluateJavascript(js, null); }
         catch (Throwable ignored) { }
+        MuseWebEngine.attach(web);
     }
 
     public class AvatarBridge {
+        final int capturedSlot;
+        final long capturedGeneration;
+        AvatarBridge(int slot, long generation) {
+            this.capturedSlot = slot;
+            this.capturedGeneration = generation;
+        }
+        int ownerSlot() { return capturedSlot; }
+
         /** Single guarded entry: token must match (both modes;
          *  listener mode additionally origin-checked by WebView
          *  and above), method must be allowlisted. */
         void dispatch(String json) {
             try {
-                if (json == null || json.length() > 4_000_000) return;
+                if (json == null) return;
+                if (json.length() > 4_000_000) {
+                    // v51: oversize data: download must not be
+                    // silent after hook preventDefault.
+                    Diagnostics.log(DownloadPolicy.stageLine(
+                        slotNumber(), DownloadPolicy.STAGE_FAILED,
+                        "data", "", "too-large"));
+                    if (json.contains("requestDownload")) {
+                        handler.post(() -> {
+                            TopToast.show(BaseSlotActivity.this,
+                                DownloadPolicy.plainFailure(
+                                    "too-large", null));
+                            if (downloadBubble != null)
+                                downloadBubble.poke("failed");
+                        });
+                    }
+                    return;
+                }
                 JSONObject o = new JSONObject(json);
                 if (!bridgeToken.equals(o.optString("t", ""))) {
                     Diagnostics.log("bridge rejected slot"
                         + slotNumber() + " code=bridge-token");
+                    // v52: a token mismatch on a download call
+                    // must not be silent — re-shim + tell user.
+                    if (json.contains("Download")) {
+                        handler.post(() -> {
+                            injectBridgeShim();
+                            injectDownloadHook();
+                            TopToast.show(BaseSlotActivity.this,
+                                "Download tap detected — znode "
+                                + "reconnected its download hook. "
+                                + "Tap the file again.", true);
+                            if (downloadBubble != null)
+                                downloadBubble.pokePending(null);
+                        });
+                    }
                     return;
                 }
                 String m = o.optString("m", "");
                 JSONArray a = o.optJSONArray("a");
                 if (a == null) a = new JSONArray();
+                if (capturedSlot != slotNumber()
+                        && !"onMuseWebEvent".equals(m)) {
+                    Diagnostics.log("bridge parked-drop slot"
+                        + capturedSlot + " code=bridge-parked");
+                    return;
+                }
                 switch (m) {
+                    case "onMuseWebEvent":
+                        onMuseWebEvent(a.optString(0)); break;
                     case "onAnimChunk": onAnimChunk(a.optString(0)); break;
                     case "onIdentity": onIdentity(a.optString(0)); break;
                     case "onAvatar": onAvatar(a.optString(0)); break;
@@ -1761,6 +3357,8 @@ public abstract class BaseSlotActivity extends Activity {
                         requestDownload2(a.optString(0),
                             a.optString(1), a.optString(2),
                             a.optString(3)); break;
+                    case "onDownloadTap":
+                        onDownloadTap(a.optString(0)); break;
                     case "onDownloadLayer":
                         onDownloadLayer(a.optString(0),
                             a.optString(1), a.optString(2)); break;
@@ -1787,6 +3385,28 @@ public abstract class BaseSlotActivity extends Activity {
             }
         }
 
+        public void onMuseWebEvent(String json) {
+            if (json == null || json.length() > 65536) return;
+            final int slot = capturedSlot;
+            final long gen = capturedGeneration;
+            handler.post(() -> {
+                String name = slotNames != null
+                        && slot >= 1 && slot <= slotNames.length
+                    ? slotNames[slot - 1] : "";
+                String url = (slot == slotNumber() && web != null)
+                    ? web.getUrl() : null;
+                if (url == null) {
+                    try {
+                        url = new SlotStore(BaseSlotActivity.this)
+                            .lastSessionUrl(slot);
+                    } catch (Throwable ignored) { }
+                }
+                MuseWebEngine.onBridgeSnapshot(
+                    getApplicationContext(), slot, gen, json,
+                    name, url);
+            });
+        }
+
         public void onAnimChunk(String json) {
             // Inline (not a new thread) so chunk order is preserved.
             try { handleAnimChunk(json); }
@@ -1799,15 +3419,28 @@ public abstract class BaseSlotActivity extends Activity {
         public void onIdentity(String json) {
             if (System.currentTimeMillis() > avatarGrabArmedUntil) return;
             avatarGrabArmedUntil = 0L; // one-shot per arming
-            new Thread(() -> saveIdentity(json)).start();
+            // v51: capture slot at arm/callback time; a switch
+            // before the thread runs must not write J1 identity
+            // into F2.
+            final int capturedSlot = slotNumber();
+            new Thread(() -> saveIdentity(json, capturedSlot)).start();
         }
 
-        // v17 download bridge. requestDownload only honours taps
-        // within 3s of a real touch on the WebView.
+        // v17 download bridge. v51: touch window is
+        // DownloadPolicy.TOUCH_WINDOW_MS (60s) — Muse generates
+        // files async after the tap, and the old 3s gate silently
+        // ate those downloads ("nothing showing"). A rejected
+        // request still shows a toast, never silent.
         public void requestDownload(String url, String name, String mime) {
-            if (System.currentTimeMillis() - lastTouchAt > 3000) {
-                Diagnostics.log("download request ignored (no recent touch) slot"
-                    + slotNumber());
+            if (!DownloadPolicy.touchAccepted(lastTouchAt,
+                    System.currentTimeMillis())) {
+                Diagnostics.log(DownloadPolicy.stageLine(slotNumber(),
+                    DownloadPolicy.STAGE_FAILED,
+                    DownloadPolicy.schemeOf(url), name, "no-touch"));
+                handler.post(() -> TopToast.show(
+                    BaseSlotActivity.this,
+                    DownloadPolicy.plainFailure("no-touch", null),
+                    true));
                 return;
             }
             handler.post(() -> startDownload(url,
@@ -1817,14 +3450,44 @@ public abstract class BaseSlotActivity extends Activity {
 
         public void requestDownload2(String url, String name,
                                      String mime, String alt) {
-            if (System.currentTimeMillis() - lastTouchAt > 3000) {
-                Diagnostics.log("download request ignored (no recent touch) slot"
-                    + slotNumber());
+            if (!DownloadPolicy.touchAccepted(lastTouchAt,
+                    System.currentTimeMillis())) {
+                Diagnostics.log(DownloadPolicy.stageLine(slotNumber(),
+                    DownloadPolicy.STAGE_FAILED,
+                    DownloadPolicy.schemeOf(url), name, "no-touch"));
+                handler.post(() -> TopToast.show(
+                    BaseSlotActivity.this,
+                    DownloadPolicy.plainFailure("no-touch", null),
+                    true));
                 return;
             }
             handler.post(() -> startDownload(url,
                 web == null ? null : web.getSettings().getUserAgentString(),
                 null, mime, -1, name, alt));
+        }
+
+        public void onDownloadTap(String json) {
+            try {
+                JSONObject o = new JSONObject(
+                    json == null ? "{}" : json);
+                handler.post(() -> onDownloadTapDetected(
+                    o.optString("via", "click"),
+                    o.optString("tag", ""),
+                    o.optString("role", ""),
+                    o.optString("aria", ""),
+                    o.optString("title", ""),
+                    o.optString("text", ""),
+                    o.optString("href", ""),
+                    o.optBoolean("download", false),
+                    o.optBoolean("interactive", false)));
+            } catch (Throwable t) {
+                Diagnostics.log(TapCapture.stageLine(slotNumber(),
+                    "tap-parse-fail", "", "", "", "",
+                    TapCapture.DOWNLOAD_BUTTON));
+                handler.post(() -> onDownloadTapDetected(
+                    "tap-parse-fail", "", "", "", "", "", "",
+                    false, true));
+            }
         }
 
         public void onDownloadLayer(String id, String layer, String info) {
@@ -1833,6 +3496,13 @@ public abstract class BaseSlotActivity extends Activity {
         }
 
         public void onDownloadLog(String msg) {
+            if (msg != null && msg.contains("hook v52 ready")) {
+                Diagnostics.log("bridge download ready slot"
+                    + slotNumber() + " mode="
+                    + (bridgeListenerMode ? "listener"
+                        : "token-fallback") + " hook=v52");
+                return;
+            }
             Diagnostics.log("download hook slot" + slotNumber() + " " + msg);
         }
 
@@ -1876,15 +3546,17 @@ public abstract class BaseSlotActivity extends Activity {
         if (destroyed || web == null) return;
         // v30: identity capture (region screenshot / anim fetch)
         // must not run over a team/probe/usage automation page.
-        if (teamActive || probeActive || usageNavActive) return;
         String url = web.getUrl();
-        if (url == null || !isMuseUrl(url)) return;
         long now = System.currentTimeMillis();
-        if (identityAttempts >= MAX_IDENTITY_ATTEMPTS) return;
-        if (now - lastIdentityAttemptAt < MIN_IDENTITY_INTERVAL_MS) return;
-        if (identityComplete()) return;
+        if (!IdentityCapture.mayArm(destroyed, isMuseUrl(url),
+                teamActive, probeActive, usageNavActive,
+                identityAttempts, MAX_IDENTITY_ATTEMPTS, now,
+                lastIdentityAttemptAt, MIN_IDENTITY_INTERVAL_MS,
+                identityComplete(),
+                identityLastBySlot[slotNumber()])) return;
         identityAttempts++;
         lastIdentityAttemptAt = now;
+        identityLastBySlot[slotNumber()] = now;
         avatarGrabArmedUntil = System.currentTimeMillis() + 25000L;
         animToken = java.util.UUID.randomUUID().toString();
         animArmedUntil = System.currentTimeMillis() + 90000L;
@@ -1898,7 +3570,12 @@ public abstract class BaseSlotActivity extends Activity {
         }
     }
 
-    private void saveIdentity(String json) {
+    private void saveIdentity(String json, int capturedSlot) {
+        if (!IdentityCapture.maySave(capturedSlot, slotNumber())) {
+            Diagnostics.log("identity dropped slot" + capturedSlot
+                + " code=switched-before-save");
+            return;
+        }
         try {
             if (json == null || json.length() > 1600000) return;
             JSONObject o = new JSONObject(json);
@@ -1942,16 +3619,21 @@ public abstract class BaseSlotActivity extends Activity {
             writeIdentity(nameOk ? candidate : null, score, method, picResult,
                 animResult);
 
-            Diagnostics.log("identity slot" + slotNumber()
-                + " method=" + method
-                + " nameCandidate=" + (candidate.isEmpty() ? "(none)" : candidate)
-                + (nameOk ? " name=accepted"
-                          : " nameReject=" + nameReject)
-                + " score=" + score + " pic=" + picResult
-                + (animSrc.isEmpty() ? "" : " anim=pending")
-                + (regionWanted ? " region=pending" : "")
-                + (diag.isEmpty() ? "" : " " + diag)
-                + (rejected.isEmpty() ? "" : " rejected[" + rejected + "]"));
+            String idSig = method + "|" + candidate + "|" + nameReject
+                + "|" + picResult + "|" + regionWanted;
+            if (!idSig.equals(identityLogSig.get(slotNumber()))) {
+                identityLogSig.put(slotNumber(), idSig);
+                Diagnostics.log("identity slot" + slotNumber()
+                    + " method=" + method
+                    + " nameCandidate=" + (candidate.isEmpty() ? "(none)" : candidate)
+                    + (nameOk ? " name=accepted"
+                              : " nameReject=" + nameReject)
+                    + " score=" + score + " pic=" + picResult
+                    + (animSrc.isEmpty() ? "" : " anim=pending")
+                    + (regionWanted ? " region=pending" : "")
+                    + (diag.isEmpty() ? "" : " " + diag)
+                    + (rejected.isEmpty() ? "" : " rejected[" + rejected + "]"));
+            }
 
             if (nameOk || "saved".equals(picResult)
                     || animResult.startsWith("saved")) {
@@ -1978,6 +3660,19 @@ public abstract class BaseSlotActivity extends Activity {
 
     private void writeIdentity(String validName, int score, String method,
                                String picResult, String animResult) {
+        if (profileMode() && validName != null && !validName.isEmpty()) {
+            // Never overwrite this agent's identity/avatar with a
+            // different account's capture.
+            String expected = EngineProfiles.detectedName(
+                this, slotNumber());
+            if (!expected.isEmpty()
+                    && EngineProfiles.identityState(expected, validName)
+                        == EngineProfiles.Identity.MISMATCH) {
+                Diagnostics.log("identity capture blocked slot"
+                    + slotNumber() + " code=identity-mismatch");
+                return;
+            }
+        }
         synchronized (IDENTITY_LOCK) {
             try {
                 SlotStore store = new SlotStore(this);
@@ -3619,20 +5314,29 @@ public abstract class BaseSlotActivity extends Activity {
 
     /** Where this slot opens: session the user left (default), else
      *  Muse main chat. Invalid/login URLs fall back to main. */
-    private String restoreUrl() {
+    private String restoreUrl() { return restoreUrlFor(slotNumber()); }
+
+    private String restoreUrlFor(int slot) {
+        String saved = null;
+        boolean restoreOn = true;
         try {
             SlotStore store = new SlotStore(this);
-            if (store.restoreLastSession()) {
-                String u = store.lastSessionUrl(slotNumber());
-                if (u != null) {
-                    lastSavedRestoreUrl = u;
-                    Diagnostics.log("session-restore slot" + slotNumber()
-                        + " open path=" + pathShape(u));
-                    return u;
-                }
-            }
+            restoreOn = store.restoreLastSession();
+            saved = profileMode()
+                ? EngineProfiles.agentUrl(this, slot)
+                : store.lastSessionUrl(slot);
         } catch (Throwable ignored) { }
-        return HOME;
+        // v48 root fix: agentUrl() returns "" when none saved;
+        // loadUrl("") rendered the blank white screen. Empty or
+        // invalid always falls back to Muse home.
+        String target = V47.restoreTarget(saved, restoreOn);
+        if (slot == slotNumber()) lastSavedRestoreUrl = target;
+        Diagnostics.log("session-restore slot" + slot
+            + " open path=" + pathShape(target)
+            + " saved=" + (saved == null || saved.isEmpty()
+                ? "none" : pathShape(saved))
+            + " fallback=" + !target.equals(saved));
+        return target;
     }
 
     /** Save manual navigation only. Probe/team/usage automated
@@ -3645,7 +5349,10 @@ public abstract class BaseSlotActivity extends Activity {
         if (url.equals(lastSavedRestoreUrl)) return;
         lastSavedRestoreUrl = url;
         try {
-            new SlotStore(this).saveLastSessionUrl(slotNumber(), url);
+            if (profileMode())
+                EngineProfiles.setAgentUrl(this, slotNumber(), url);
+            else
+                new SlotStore(this).saveLastSessionUrl(slotNumber(), url);
             Diagnostics.log("session-restore slot" + slotNumber()
                 + " saved path=" + pathShape(url));
         } catch (Throwable ignored) { }
@@ -3675,12 +5382,27 @@ public abstract class BaseSlotActivity extends Activity {
             av.setAgent(store.avatarBitmap(slotNumber()), myName(),
                 slotNumber(), Theme.ACCENT, true);
             UsageStore.Entry usage = UsageStore.get(this, slotNumber());
-            av.setUsage(usage.percent, UsageStore.showRings(this));
+            boolean showUsage = UsageStore.showRings(this);
+            av.setUsage(usage.percent, showUsage);
             LinearLayout.LayoutParams avLp =
                 new LinearLayout.LayoutParams(dp(84), dp(84));
             avLp.gravity = Gravity.CENTER_HORIZONTAL;
             av.setLayoutParams(avLp);
             col.addView(av);
+            if (showUsage) {
+                // v58: badge below the pic, never over the face.
+                TextView badge = AvatarView.usageBadge(this,
+                    usage.percent, V47.usageStale(usage.percent,
+                        usage.updated, System.currentTimeMillis()));
+                LinearLayout.LayoutParams badgeLp =
+                    new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+                badgeLp.gravity = Gravity.CENTER_HORIZONTAL;
+                badgeLp.setMargins(0, dp(6), 0, 0);
+                badge.setLayoutParams(badgeLp);
+                col.addView(badge);
+            }
 
             TextView name = new TextView(this);
             name.setText(myName());
@@ -3700,6 +5422,9 @@ public abstract class BaseSlotActivity extends Activity {
                 + (usage.known() ? usage.percent + "% used"
                     + (usage.reset == null || usage.reset.isEmpty()
                         ? "" : " • " + usage.reset)
+                    + " \u2022 " + V47.usageAgeLabel(usage.percent,
+                        usage.updated, System.currentTimeMillis(),
+                        false, false)
                     : "--% (not found yet)"));
             sub.setTextSize(13);
             sub.setTextColor(Theme.MUTED);
@@ -3720,14 +5445,16 @@ public abstract class BaseSlotActivity extends Activity {
                 Button b = new Button(this);
                 b.setText(labels[i]);
                 b.setAllCaps(false);
-                b.setTextColor(Theme.TEXT);
+                b.setTextColor(i == 0 ? Theme.ON_ACCENT : Theme.TEXT);
                 GradientDrawable bg = new GradientDrawable();
                 bg.setCornerRadius(dp(12));
                 bg.setColor(i == 0 ? Theme.ACCENT : Theme.INPUT);
                 if (i != 0) bg.setStroke(dp(1), Theme.BORDER);
                 b.setBackground(bg);
+                b.setMinHeight(dp(48));
                 LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
                 blp.setMargins(0, dp(4), 0, dp(4));
                 b.setLayoutParams(blp);
                 b.setOnClickListener(v -> {
@@ -3744,7 +5471,7 @@ public abstract class BaseSlotActivity extends Activity {
                             finish();
                             break;
                         }
-                        case 1: startUsageDiscovery(); break;
+                        case 1: refreshUsageManual(); break;
                         case 2: openMainChat(); break;
                         case 3: showLinkSessionDialog(); break;
                         case 4: openDownloads(); break;
@@ -3794,6 +5521,292 @@ public abstract class BaseSlotActivity extends Activity {
     private boolean usageNavActive = false;
     private int usageNavStep = 0;
     private String usageNavReturnUrl = "";
+
+    // ---------- v54 visible-learn usage ----------
+    // Headless drawer/sheet navigation stayed unreliable on the
+    // phone, so whenever the VISIBLE agent page shows Weekly
+    // limit / a usage progressbar, scrape + parse + store it
+    // immediately. Polling is bounded: page finish, after taps
+    // (debounced), and every 15s while this screen is resumed.
+    // Guided mode polls every 1.5s for up to ~90s. Never clicks
+    // anything; billing/upgrade/manage/subscription/plan/
+    // approve are never touched. Logs carry counts + labelHash
+    // only (inventory), never raw labels/text/URLs.
+    private boolean activityResumed = false;
+    private boolean visibleScrapeInFlight = false;
+    private long lastVisibleScrapeAt = 0L;
+    private String lastVisibleLogSig = "";
+    private int lastVisibleToastSlot = 0;
+    private int lastVisibleToastPercent = -1;
+    private long lastVisibleToastAt = 0L;
+    private boolean guidedUsageActive = false;
+    private long guidedStartedAt = 0L;
+    private int guidedSlot = 0;
+    private LinearLayout guidedBanner;
+
+    private final Runnable visiblePoll = new Runnable() {
+        @Override public void run() {
+            if (destroyed || !activityResumed) return;
+            scrapeVisibleUsage(false);
+            handler.postDelayed(this, V54.VISIBLE_POLL_MS);
+        }
+    };
+    private final Runnable visibleDebounce =
+        () -> scrapeVisibleUsage(false);
+    private final Runnable guidedPoll = new Runnable() {
+        @Override public void run() {
+            if (destroyed || !guidedUsageActive) return;
+            String act = V54.guidedAction(false, false,
+                guidedStartedAt, System.currentTimeMillis());
+            if (V54.GUIDED_TIMEOUT.equals(act)) {
+                finishGuidedTimeout();
+                return;
+            }
+            scrapeVisibleUsage(true);
+            handler.postDelayed(this, V54.GUIDED_POLL_MS);
+        }
+    };
+
+    private void startVisibleUsagePoll() {
+        handler.removeCallbacks(visiblePoll);
+        handler.postDelayed(visiblePoll, V54.VISIBLE_POLL_MS);
+    }
+    private void stopVisibleUsagePoll() {
+        handler.removeCallbacks(visiblePoll);
+        handler.removeCallbacks(visibleDebounce);
+        handler.removeCallbacks(guidedPoll);
+    }
+    private void scheduleVisibleUsageScrape(long delayMs) {
+        handler.removeCallbacks(visibleDebounce);
+        handler.postDelayed(visibleDebounce, delayMs);
+    }
+    private void scheduleGuidedPoll() {
+        handler.removeCallbacks(guidedPoll);
+        handler.postDelayed(guidedPoll, V54.GUIDED_POLL_MS);
+    }
+
+    private void scrapeVisibleUsage(boolean guided) {
+        if (destroyed || web == null || visibleScrapeInFlight)
+            return;
+        if ((teamActive || probeActive) && !guided) return;
+        if (usageNavActive) return; // legacy discovery clicking
+        String url = web.getUrl();
+        if (url == null || !isMuseUrl(url)) return;
+        long now = System.currentTimeMillis();
+        if (now - lastVisibleScrapeAt < (guided ? 1000L : 3000L))
+            return;
+        lastVisibleScrapeAt = now;
+        visibleScrapeInFlight = true;
+        final int capturedSlot = slotNumber();
+        final WebView capturedWeb = web;
+        try {
+            web.evaluateJavascript(UsageNav.VISIBLE_JS, value -> {
+                visibleScrapeInFlight = false;
+                if (destroyed) return;
+                // Identity guard: warm switch mid-scrape drops
+                // the result instead of writing the wrong slot.
+                if (web != capturedWeb
+                        || !V54.maySaveVisible(capturedSlot,
+                            slotNumber())) {
+                    Diagnostics.log("usage visible slot"
+                        + capturedSlot + " dropped=identity");
+                    return;
+                }
+                JSONObject o = parseJsJson(value);
+                if (o == null) return;
+                int percent = o.optInt("percent", -1);
+                String reset = o.optString("reset", "").trim();
+                String source = o.optString("source", "");
+                boolean inSheet = o.optBoolean("inSheet", false);
+                boolean weeklyCtx =
+                    o.optBoolean("weeklyContext", false);
+                String inv = o.optString("inventory", "");
+                if (V54.visibleAccepted(percent, inSheet,
+                        weeklyCtx, false)
+                        && autoIdentityBlocked(capturedSlot)) {
+                    Diagnostics.log("usage visible slot"
+                        + capturedSlot
+                        + " dropped=wrong-account");
+                } else if (V54.visibleAccepted(percent, inSheet,
+                        weeklyCtx, false)) {
+                    UsageStore.Entry prev =
+                        UsageStore.get(this, capturedSlot);
+                    int prevPercent = prev.percent;
+                    long prevUpdated = prev.updated;
+                    UsageStore.record(this, capturedSlot, percent,
+                        reset, "visible-" + source);
+                    Diagnostics.log("usage visible slot"
+                        + capturedSlot + " percent=" + percent
+                        + " source=visible-" + source
+                        + " sheet=" + inSheet + " inv " + inv);
+                    long now2 = System.currentTimeMillis();
+                    boolean toast = guidedUsageActive
+                        && guidedSlot == capturedSlot
+                        || V54.shouldToastUsage(prevPercent,
+                            prevUpdated, percent, now2,
+                            lastVisibleToastSlot == capturedSlot
+                                ? lastVisibleToastPercent : -1,
+                            lastVisibleToastSlot == capturedSlot
+                                ? lastVisibleToastAt : 0L);
+                    if (toast) {
+                        lastVisibleToastSlot = capturedSlot;
+                        lastVisibleToastPercent = percent;
+                        lastVisibleToastAt = now2;
+                        TopToast.show(this, myName()
+                            + " weekly usage: " + percent
+                            + "% used · just now", true);
+                    }
+                    if (guidedUsageActive
+                            && guidedSlot == capturedSlot) {
+                        finishGuidedCaptured(percent);
+                    }
+                } else {
+                    String sig = o.optString("reject", "")
+                        + "|" + inv;
+                    if (!sig.equals(lastVisibleLogSig)) {
+                        lastVisibleLogSig = sig;
+                        Diagnostics.log("usage visible slot"
+                            + capturedSlot + " parse=none reject="
+                            + o.optString("reject", "")
+                            + " inv " + inv);
+                    }
+                }
+            });
+        } catch (Throwable e) {
+            visibleScrapeInFlight = false;
+            Diagnostics.log("usage visible inject failed slot"
+                + slotNumber() + " code=inject");
+        }
+    }
+
+    /** Guided "Open agent & capture": banner steps + fast
+     *  visible polling. The user taps menu/drawer -> Settings
+     *  -> Weekly limit; znode captures automatically. */
+    private void startGuidedUsageCapture() {
+        // v55: manual capture FALLBACK only, after repeated
+        // silent failures or explicit user choice. Primary
+        // capture is silent and never opens this screen.
+        if (destroyed) return;
+        if (teamActive || probeActive) {
+            TopToast.show(this,
+                "Wait for the current job to finish first", true);
+            return;
+        }
+        guidedUsageActive = true;
+        guidedStartedAt = System.currentTimeMillis();
+        guidedSlot = slotNumber();
+        lastVisibleScrapeAt = 0L;
+        showGuidedBanner();
+        Diagnostics.log("usage guided slot" + guidedSlot
+            + " start fallback=manual");
+        scrapeVisibleUsage(true);
+        scheduleGuidedPoll();
+    }
+
+    private void showGuidedBanner() {
+        removeGuidedBanner();
+        if (rootOverlay == null) return;
+        LinearLayout banner = new LinearLayout(this);
+        banner.setOrientation(LinearLayout.HORIZONTAL);
+        banner.setGravity(Gravity.CENTER_VERTICAL);
+        banner.setPadding(dp(14), dp(10),
+            dp(SakugaUi.on() ? 19 : 14),
+            dp(SakugaUi.on() ? 15 : 10));
+        if (SakugaUi.on()) {
+            banner.setBackground(SakugaUi.panelCard(this));
+        } else {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(16));
+            bg.setColor(Theme.SURFACE);
+            bg.setStroke(dp(1), Theme.BORDER);
+            banner.setBackground(bg);
+        }
+        TextView steps = new TextView(this);
+        steps.setText("Capture weekly usage\n"
+            + "1 Tap menu/drawer   2 Tap Settings   "
+            + "3 Scroll to Weekly limit\n"
+            + "znode captures automatically");
+        steps.setTextColor(Theme.TEXT);
+        steps.setTextSize(14);
+        steps.setLineSpacing(0, 1.3f);
+        steps.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        banner.addView(steps);
+        Button cancel = new Button(this);
+        cancel.setText("Cancel");
+        cancel.setAllCaps(false);
+        cancel.setTextColor(SakugaUi.on()
+            ? Theme.SAKUGA_INK : Theme.TEXT);
+        cancel.setMinHeight(dp(48));
+        cancel.setMinWidth(dp(48));
+        if (SakugaUi.on()) {
+            cancel.setBackground(SakugaUi.buttonPanel(this,
+                Theme.SAKUGA_CARD));
+            cancel.setPadding(dp(14), dp(8), dp(19), dp(13));
+            SakugaUi.attachPressOnly(cancel);
+        }
+        cancel.setOnClickListener(v ->
+            cancelGuidedUsageCapture(true));
+        banner.addView(cancel);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.TOP;
+        lp.setMargins(dp(12), dp(64), dp(12), 0);
+        banner.setLayoutParams(lp);
+        guidedBanner = banner;
+        rootOverlay.addView(banner);
+        banner.bringToFront();
+    }
+
+    private void removeGuidedBanner() {
+        if (guidedBanner != null && rootOverlay != null) {
+            try { rootOverlay.removeView(guidedBanner); }
+            catch (Throwable ignored) { }
+        }
+        guidedBanner = null;
+    }
+
+    private void finishGuidedCaptured(int percent) {
+        guidedUsageActive = false;
+        handler.removeCallbacks(guidedPoll);
+        removeGuidedBanner();
+        Diagnostics.log("usage guided slot" + guidedSlot
+            + " captured percent=" + percent);
+        // Return home so the updated ring/badge is visible.
+        handler.postDelayed(() -> {
+            if (!destroyed) goHome();
+        }, 800);
+    }
+
+    private void finishGuidedTimeout() {
+        guidedUsageActive = false;
+        handler.removeCallbacks(guidedPoll);
+        removeGuidedBanner();
+        Diagnostics.log("usage guided slot" + guidedSlot
+            + " timeout");
+        if (destroyed || isFinishing()) return;
+        Ui.builder(this)
+            .setTitle("Weekly usage not captured")
+            .setMessage("znode did not see Weekly limit on "
+                + myName() + "'s page in time. The old value "
+                + "stays — nothing was invented. Try again and "
+                + "scroll Settings to Weekly limit.")
+            .setPositiveButton("Try again",
+                (d, w) -> startGuidedUsageCapture())
+            .setNegativeButton("Later", null)
+            .show();
+    }
+
+    private void cancelGuidedUsageCapture(boolean tellUser) {
+        if (!guidedUsageActive && guidedBanner == null) return;
+        guidedUsageActive = false;
+        handler.removeCallbacks(guidedPoll);
+        removeGuidedBanner();
+        if (tellUser && !destroyed)
+            TopToast.show(this, "Usage capture cancelled", false);
+    }
+
 
     private void scheduleUsageScrape(long delayMs, boolean force) {
         handler.postDelayed(() -> scrapeUsage(force), delayMs);
@@ -3863,7 +5876,7 @@ public abstract class BaseSlotActivity extends Activity {
     private void usageScrapeFailed(boolean force, String reject) {
         UsageStore.recordAttempt(this, slotNumber(), reject);
         if (usageNavActive) {
-            if (usageNavStep < 6) {
+            if (usageNavStep < 12) {
                 handler.postDelayed(this::usageDiscoveryClick, 600);
             } else {
                 finishUsageDiscovery(false);
@@ -3884,37 +5897,23 @@ public abstract class BaseSlotActivity extends Activity {
         }
     }
 
-    private void logUsageCandidates(JSONObject o, int percent, String source,
-                                    String reject, boolean force) {
+    private void logUsageCandidates(JSONObject o, int percent,
+                                    String source, String reject,
+                                    boolean force) {
         try {
+            // v54: counts + labelHash only. Never raw candidate
+            // text, reset text, labels or URLs in diagnostics.
             org.json.JSONArray cands = o.optJSONArray("candidates");
             int n = cands == null ? 0 : cands.length();
-            StringBuilder top = new StringBuilder();
-            for (int i = 0; i < Math.min(n, 5); i++) {
-                JSONObject c = cands.optJSONObject(i);
-                if (c == null) continue;
-                if (top.length() > 0) top.append("; ");
-                top.append(c.optString("tag")).append(":'")
-                    .append(truncate(c.optString("text"), 56)).append("'")
-                    .append(" s=").append(c.optInt("score"))
-                    .append(c.optBoolean("visible") ? " vis" : " hid");
-                String parse = c.optString("parse", "");
-                String rej = c.optString("reject", "");
-                if (!parse.isEmpty()) top.append(" parse=").append(parse);
-                else if (!rej.isEmpty()) top.append(" reject=").append(rej);
-            }
             String line = "usage slot" + slotNumber()
                 + " candidates=" + n
                 + (percent >= 0
                     ? " parse=" + percent + "% source=" + source
-                        + (o.optString("reset", "").isEmpty() ? ""
-                            : " reset='" + truncate(o.optString("reset"), 48) + "'")
                     : " parse=none reject=" + reject)
-                + " top=[" + top + "]";
-            if (line.length() > 700) line = line.substring(0, 700) + "…";
+                + " sheet=" + o.optBoolean("sheet", false)
+                + " drawer=" + o.optBoolean("drawer", false)
+                + " inv " + o.optString("inventory", "");
             long now = System.currentTimeMillis();
-            // Dedupe identical candidate sets (page retries) for 10 min,
-            // except a manual Refresh which always logs its evidence.
             if (!force && line.equals(lastUsageLogSig)
                     && now - lastUsageLogAt < 10L * 60 * 1000) return;
             lastUsageLogSig = line;
@@ -3929,88 +5928,7 @@ public abstract class BaseSlotActivity extends Activity {
         return t.length() <= max ? t : t.substring(0, max) + "…";
     }
 
-    private static final String USAGE_JS =
-        "(function(){try{"
-        + "function clean(t){return String(t||'').replace(/\\s+/g,' ').trim();}"
-        + "function inChat(el){var n=el;for(var i=0;i<6&&n;i++){"
-        + "var c=String((n.className&&n.className.baseVal!==undefined?n.className.baseVal:n.className)||'').toLowerCase();"
-        + "if(/message|bubble|markdown|prose|composer|editor/.test(c))return true;"
-        + "n=n.parentElement;}return false;}"
-        + "function parsePct(text){var t=text.toLowerCase();var m;"
-        + "m=t.match(/(\\d{1,3})\\s*%\\s*(remaining|left|available)/);"
-        + "if(m)return {p:100-parseInt(m[1],10),src:'remaining'};"
-        + "m=t.match(/(remaining|left|available)[^%]{0,30}?(\\d{1,3})\\s*%/);"
-        + "if(m)return {p:100-parseInt(m[2],10),src:'remaining'};"
-        + "m=t.match(/(\\d{1,3})\\s*%\\s*(used|of\\s+(your\\s+)?(weekly|usage|limit|allowance))/);"
-        + "if(m)return {p:parseInt(m[1],10),src:'used'};"
-        + "m=t.match(/(weekly|usage|used|limit)[^%]{0,48}?(\\d{1,3})\\s*%/);"
-        + "if(m)return {p:parseInt(m[2],10),src:'keyword-percent'};"
-        + "if(/weekly|usage/.test(t)){m=t.match(/(\\d{1,3})\\s*%/);"
-        + "if(m)return {p:parseInt(m[1],10),src:'usage-percent'};}"
-        + "if(/weekly|usage|limit|allowance|tokens/.test(t)){"
-        + "m=t.match(/([\\d.]+)\\s*([km])?\\s*(?:of|\\/)\\s*([\\d.]+)\\s*([km])?/);"
-        + "if(m){function v(n,u){var x=parseFloat(n);"
-        + "if(u==='k')x*=1e3;if(u==='m')x*=1e6;return x;}"
-        + "var a=v(m[1],m[2]),b=v(m[3],m[4]||m[2]);"
-        + "if(b>0&&a>=0&&a<=b*1.05)"
-        + "return {p:Math.round(a/b*100),src:'fraction'};}}"
-        + "return null;}"
-        + "var els=document.querySelectorAll('div,span,p,li,button,a,[role=\"progressbar\"],progress');"
-        + "var cands=[];var scanned=0;var seenText={};"
-        + "for(var i=0;i<els.length&&scanned<4000;i++){var e=els[i];scanned++;"
-        + "var role=e.getAttribute&&e.getAttribute('role')||'';"
-        + "var isBar=role==='progressbar'||e.tagName==='PROGRESS';"
-        + "if(!isBar&&e.children&&e.children.length>6)continue;"
-        + "var aria=clean(e.getAttribute&&e.getAttribute('aria-label')||'');"
-        + "var text=clean(e.innerText||e.textContent||'');"
-        + "if(isBar){var anc=e;for(var a=0;a<3&&anc;a++){"
-        + "var at=clean(anc.innerText||'');"
-        + "if(at.length>=3&&at.length<=220){text=at;break;}anc=anc.parentElement;}}"
-        + "var combined=clean(text+' '+aria);var low=combined.toLowerCase();"
-        + "if(combined.length<3||combined.length>220)continue;"
-        + "if(seenText[combined])continue;seenText[combined]=1;"
-        + "if(!/%|weekly|usage|reset|limit|remaining|allowance|tokens/.test(low))continue;"
-        + "if(inChat(e))continue;"
-        + "var r=e.getBoundingClientRect();var vis=r.width>0&&r.height>0;"
-        + "if(vis&&r.height>150)continue;"
-        + "var score=0;"
-        + "if(/weekly/.test(low))score+=40;"
-        + "if(/usage/.test(low))score+=30;"
-        + "if(/%/.test(low))score+=25;"
-        + "if(/used|remaining|left/.test(low))score+=15;"
-        + "if(/reset|renew/.test(low))score+=15;"
-        + "if(/limit|allowance/.test(low))score+=10;"
-        + "if(isBar)score+=20;"
-        + "if(vis)score+=10;"
-        + "if(combined.length<=90)score+=8;"
-        + "var parse='',reject='',p=-1,src='';"
-        + "if(isBar){var nowV=parseFloat(e.getAttribute('aria-valuenow')||e.value);"
-        + "var maxV=parseFloat(e.getAttribute('aria-valuemax')||e.max||100);"
-        + "if(/weekly|usage/.test(low)&&isFinite(nowV)&&isFinite(maxV)&&maxV>0){"
-        + "p=Math.round(nowV/maxV*100);src='progressbar';parse=p+'%';}"
-        + "else reject='progressbar-no-usage-label';}"
-        + "if(p<0){var pp=parsePct(combined);"
-        + "if(pp){if(pp.p>=0&&pp.p<=100){p=pp.p;src=pp.src;parse=p+'%';}"
-        + "else reject='percent-out-of-range';}"
-        + "else reject=/%/.test(low)?'percent-no-usage-context':'keyword-no-percent';}"
-        + "cands.push({tag:e.tagName.toLowerCase(),text:combined.slice(0,90),"
-        + "score:score,visible:vis,parse:parse,reject:reject,p:p,src:src,low:low});}"
-        + "cands.sort(function(a,b){return b.score-a.score;});"
-        + "var bestP=-1,bestSrc='',reset='';"
-        + "for(var j=0;j<cands.length;j++){"
-        + "if(cands[j].p>=0&&cands[j].score>=45){bestP=cands[j].p;bestSrc=cands[j].src;break;}}"
-        + "for(var k=0;k<Math.min(cands.length,10);k++){"
-        + "var m2=cands[k].text.match(/(resets?|renews?|refreshes?)([^.;]{0,64})/i);"
-        + "if(m2&&/(\\d|monday|tuesday|wednesday|thursday|friday|saturday|sunday|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|tomorrow|today)/.test(m2[2].toLowerCase())){"
-        + "reset=clean(m2[1]+m2[2]).slice(0,64);break;}}"
-        + "var out=cands.slice(0,8).map(function(c){return {tag:c.tag,text:c.text,"
-        + "score:c.score,visible:c.visible,parse:c.parse,reject:c.reject};});"
-        + "var rejectAll=bestP>=0?'':(cands.length===0?'no-usage-candidates':"
-        + "(cands[0].reject||'below-confidence'));"
-        + "return JSON.stringify({percent:bestP,source:bestSrc,reset:reset,"
-        + "reject:rejectAll,candidates:out});"
-        + "}catch(e){return JSON.stringify({percent:-1,reject:'js-error',candidates:[]});}})()";
-
+    private static final String USAGE_JS = UsageNav.USAGE_JS;
 
     /** v20 manual Refresh: find usage wherever Muse hides it. */
     private void startUsageDiscovery() {
@@ -4052,94 +5970,15 @@ public abstract class BaseSlotActivity extends Activity {
                     finishUsageDiscovery(false);
                     return;
                 }
-                StringBuilder cands = new StringBuilder();
-                org.json.JSONArray arr = o.optJSONArray("candidates");
-                if (arr != null) {
-                    for (int i = 0; i < Math.min(arr.length(), 6); i++) {
-                        JSONObject c = arr.optJSONObject(i);
-                        if (c == null) continue;
-                        if (cands.length() > 0) cands.append("; ");
-                        cands.append(c.optString("tag")).append(":'")
-                            .append(truncate(c.optString("label"), 40))
-                            .append("' href=").append(c.optString("href"))
-                            .append(" s=").append(c.optInt("score"));
-                    }
-                }
-                org.json.JSONArray inv = o.optJSONArray("inventory");
-                if (inv != null && inv.length() > 0) {
-                    StringBuilder ib = new StringBuilder();
-                    for (int i = 0; i < inv.length(); i++) {
-                        JSONObject c = inv.optJSONObject(i);
-                        if (c == null) continue;
-                        if (ib.length() > 0) ib.append("; ");
-                        ib.append(c.optString("tag"));
-                        if (!c.optString("text").isEmpty()) {
-                            ib.append(":'").append(truncate(
-                                c.optString("text"), 24)).append("'");
-                        }
-                        if (!c.optString("aria").isEmpty()) {
-                            ib.append(" aria:'").append(truncate(
-                                c.optString("aria"), 24)).append("'");
-                        }
-                        ib.append(" ").append(c.optInt("w")).append("x")
-                          .append(c.optInt("h")).append("@")
-                          .append(c.optInt("x")).append(",")
-                          .append(c.optInt("y"));
-                        if (c.optBoolean("svg")) ib.append(" svg");
-                        if (!c.optString("role").isEmpty()) {
-                            ib.append(" role=").append(c.optString("role"));
-                        }
-                        if (c.optBoolean("bottomNav")) ib.append(" bottomNav");
-                    }
-                    String invLine = "usage-nav slot" + slotNumber()
-                        + " inventory step=" + step + " [" + ib + "]";
-                    for (int i = 0; i < invLine.length(); i += 900) {
-                        Diagnostics.log(invLine.substring(i,
-                            Math.min(invLine.length(), i + 900))
-                            + (i + 900 < invLine.length() ? " …" : ""));
-                    }
-                }
-                org.json.JSONArray mt = o.optJSONArray("menuTexts");
-                if (mt != null && mt.length() > 0) {
-                    StringBuilder mb = new StringBuilder();
-                    for (int i = 0; i < mt.length(); i++) {
-                        if (mb.length() > 0) mb.append(" | ");
-                        mb.append(truncate(mt.optString(i), 40));
-                    }
-                    String mline = "usage-nav slot" + slotNumber()
-                        + " menuTexts step=" + step + " [" + mb + "]";
-                    for (int i = 0; i < mline.length(); i += 900) {
-                        Diagnostics.log(mline.substring(i,
-                            Math.min(mline.length(), i + 900))
-                            + (i + 900 < mline.length() ? " …" : ""));
-                    }
-                }
-                org.json.JSONArray st = o.optJSONArray("settingsTexts");
-                if (st != null && st.length() > 0) {
-                    StringBuilder sb = new StringBuilder();
-                    for (int i = 0; i < st.length(); i++) {
-                        if (sb.length() > 0) sb.append(" | ");
-                        sb.append(truncate(st.optString(i), 40));
-                    }
-                    String sline = "usage-nav slot" + slotNumber()
-                        + " settingsTexts step=" + step + " [" + sb + "]";
-                    for (int i = 0; i < sline.length(); i += 900) {
-                        Diagnostics.log(sline.substring(i,
-                            Math.min(sline.length(), i + 900))
-                            + (i + 900 < sline.length() ? " …" : ""));
-                    }
-                }
                 boolean clicked = o.optBoolean("clicked", false);
-                String line = "usage-nav slot" + slotNumber()
+                // v54: hashed inventory only — no raw labels,
+                // hrefs, menu/settings text in diagnostics.
+                Diagnostics.log("usage-nav slot" + slotNumber()
                     + " step=" + step + " clicked=" + clicked
-                    + (clicked ? " stage=" + o.optString("stage")
-                        + " control='" + truncate(
-                        o.optString("label"), 48) + "' href="
-                        + o.optString("href") + " score="
-                        + o.optInt("score") : "")
-                    + " candidates=[" + cands + "]";
-                if (line.length() > 700) line = line.substring(0, 700) + "…";
-                Diagnostics.log(line);
+                    + " stage=" + o.optString("stage", "")
+                    + " labelHash=" + V53.inventoryHash(
+                        o.optString("label", ""))
+                    + " inv " + o.optString("inventory", ""));
                 if (!clicked) {
                     finishUsageDiscovery(false);
                     return;
@@ -4164,9 +6003,21 @@ public abstract class BaseSlotActivity extends Activity {
         usageForceToast = false;
         Diagnostics.log("usage-nav slot" + slotNumber()
             + " finish found=" + found + " steps=" + usageNavStep);
-        if (!found) {
-            TopToast.show(this, "Weekly usage not found yet (ring stays --%). "
-                + "Diagnostics now list the settings controls znode saw.", true);
+        if (!found && !destroyed && !isFinishing()) {
+            // v54: terminal dialog with guided visible capture
+            // instead of a dead-end toast.
+            Ui.builder(this)
+                .setTitle("Weekly usage not updated")
+                .setMessage("znode could not find weekly usage "
+                    + "for " + myName() + " automatically. Tap "
+                    + "Open agent & capture, then open Settings "
+                    + "\u2192 Weekly limit \u2014 znode captures "
+                    + "it automatically. The old value stays "
+                    + "until a real check succeeds.")
+                .setPositiveButton("Open agent & capture",
+                    (d, w) -> startGuidedUsageCapture())
+                .setNegativeButton("Later", null)
+                .show();
         }
         // Return to the session the user was in; automated navigation
         // must not become the restore point.
@@ -4196,7 +6047,10 @@ public abstract class BaseSlotActivity extends Activity {
             suppressRestoreSaveUntil = System.currentTimeMillis() + 10000;
             lastSavedRestoreUrl = back;
             try {
-                new SlotStore(this).saveLastSessionUrl(slotNumber(), back);
+                if (profileMode())
+                    EngineProfiles.setAgentUrl(this, slotNumber(), back);
+                else
+                    new SlotStore(this).saveLastSessionUrl(slotNumber(), back);
             } catch (Throwable ignored) { }
             web.loadUrl(back);
         }
@@ -4210,155 +6064,13 @@ public abstract class BaseSlotActivity extends Activity {
     // scroll settings page if below fold -> scrape %/fraction/
     // reset -> return to original session (sheet closed if same
     // URL). Bottom-nav tabs and logout/delete/report never clicked.
+    /** v47 deterministic More -> Settings -> Usage. Exact labels
+     *  only; billing/upgrade/manage/subscription/plan/approve are
+     *  never clicked (UsageNav/V47 allowlist). */
     private String usageNavJs(int step) {
-        return "(function(){try{"
-        + "var STEP=" + step + ";"
-        + "function clean(t){return String(t||'').replace(/\\s+/g,' ').trim();}"
-        + "function shape(h){try{var u=new URL(h,location.href);return u.pathname.split('/').map(function(seg){return seg.length>14||/^[0-9a-f-]{16,}$/i.test(seg)?':id':seg;}).join('/');}catch(e){return '';}}"
-        + "function path(e){try{return e.href?new URL(e.href,location.href).pathname:'';}catch(x){return '';}}"
-        + "function bottomNav(e,text,aria,r){var p=path(e).toLowerCase();"
-        + "if(p==='/'||p==='/feed'||p==='/ideas'||p==='/goals'||p.indexOf('/library')===0)return true;"
-        + "if(/^(chat|chat, new messages|feed|ideas|goals|library|more)$/.test(aria.toLowerCase()))return true;"
-        + "if(r.top>window.innerHeight*0.82&&e.closest&&e.closest('nav,footer'))return true;"
-        + "return false;}"
-        + "function role(e,text,aria,r){"
-        + "if(aria.toLowerCase()==='back to main chat')return 'back-main';"
-        + "var lab2=(text+' '+aria).toLowerCase();"
-        + "if(r.top<70&&r.left<90&&/\\bchats\\b/.test(lab2)&&/(open|unread)/.test(lab2))return 'chats-open';"
-        + "if((aria.toLowerCase()==='more'||text.toLowerCase()==='more')&&r.top>window.innerHeight*0.82)return 'more';"
-        + "if(e.tagName==='BUTTON'&&r.top<70&&r.left>40&&r.width>120&&r.height>=24&&r.height<=64&&text.length>2)return 'title-pill';"
-        + "if(bottomNav(e,text,aria,r))return 'bottom-nav';return '';}"
-        + "function black(lab){return /log ?out|sign ?out|delete|remove|deactivate|\\breact\\b|\\breply\\b|more options|share|download|attach|upload|voice|microphone|dictate|gift|invite|send message|report an issue|create a space/.test(lab);}"
-        + "function inChat(el){var n=el;for(var i=0;i<6&&n;i++){var c=String((n.className&&n.className.baseVal!==undefined?n.className.baseVal:n.className)||'').toLowerCase();"
-        + "if(/message|bubble|markdown|prose|composer|editor/.test(c))return true;n=n.parentElement;}return false;}"
-        + "var els=document.querySelectorAll('button,a,[role=\"button\"],[role=\"menuitem\"],[role=\"tab\"],[aria-label]');"
-        + "var inv=[],cands=[],seen={},morePick=null,titlePick=null,avatarPick=null;"
-        + "for(var i=0;i<els.length;i++){var e=els[i];"
-        + "var r=e.getBoundingClientRect();"
-        + "if(r.width<8||r.height<8||r.width>460||r.height>110)continue;"
-        + "var text=clean(e.innerText||e.textContent||'');"
-        + "var aria=clean(e.getAttribute&&e.getAttribute('aria-label')||'');"
-        + "var label=clean(text+' '+aria);var low=label.toLowerCase();"
-        + "var href=e.href?shape(e.href):'';"
-        + "var ro=role(e,text,aria,r);var bn=bottomNav(e,text,aria,r);"
-        + "var key=e.tagName+'|'+aria+'|'+text.slice(0,24)+'|'+Math.round(r.left)+','+Math.round(r.top);"
-        + "if(!seen[key]&&inv.length<60){seen[key]=1;"
-        + "inv.push({tag:e.tagName.toLowerCase(),text:text.slice(0,24),aria:aria.slice(0,32),w:Math.round(r.width),h:Math.round(r.height),x:Math.round(r.left),y:Math.round(r.top),svg:!!(e.querySelector&&e.querySelector('svg,img')),href:href,role:ro,bottomNav:bn});}"
-        + "if(ro==='more'&&!morePick)morePick={el:e,label:label||'More'};"
-        + "if(ro==='title-pill'&&!titlePick)titlePick={el:e,label:label};"
-        + "if(bn||black(low)||inChat(e))continue;"
-        + "if(!/settings|profile|account|subscription|billing|plan|usage|weekly|upgrade|manage/.test(low+' '+href))continue;"
-        + "if(label.length>90)continue;"
-        + "var score=0;"
-        + "if(/usage|weekly/.test(href))score+=100;"
-        + "if(/subscription|billing|plan/.test(href))score+=90;"
-        + "if(/settings/.test(href))score+=70;"
-        + "if(/^(usage|weekly usage|subscription|billing|plan)$/.test(label.toLowerCase()))score+=95;"
-        + "else if(/usage|weekly|subscription|billing/.test(low))score+=60;"
-        + "if(/^(settings|profile|account|manage account)$/.test(label.toLowerCase()))score+=75;"
-        + "else if(/settings|profile|account/.test(low))score+=40;"
-        + "cands.push({el:e,tag:e.tagName.toLowerCase(),label:label.slice(0,60),href:href,score:score,role:ro});}"
-        + "/* v26: text rows. Screenshot evidence: More sheet rows are"
-        + "   Chat/Feed/Ideas/Goals/Library, Spaces, Report an issue,"
-        + "   Settings (exact, bottom). v25 missed Settings: text span is"
-        + "   narrow (<70px) and sheet may not be fixed/dialog. Now: narrow"
-        + "   text allowed, exact-label rows in lower sheet area or overlay"
-        + "   count, click climbs to the wide row container. */"
-        + "var menuTexts=[],rowSeen={},settingsTexts=[];"
-        + "var rows=document.querySelectorAll('div,span,li,p,a,button');"
-        + "var rowList=[];"
-        + "for(var i=0;i<rows.length;i++){var e=rows[i];"
-        + "if(e.children&&e.children.length>6)continue;"
-        + "var r=e.getBoundingClientRect();"
-        + "if(r.width<30||r.height<13||r.height>96)continue;"
-        + "if(r.top<0||r.top>window.innerHeight)continue;"
-        + "if(e.closest&&e.closest('article,[data-message],textarea'))continue;"
-        + "if(inChat(e))continue;"
-        + "var text=clean(e.innerText||e.textContent||'');"
-        + "if(text.length<2||text.length>70)continue;"
-        + "var key=text+'@'+Math.round(r.top);"
-        + "if(rowSeen[key])continue;rowSeen[key]=1;"
-        + "rowList.push({el:e,text:text,r:r});"
-        + "if(menuTexts.length<48)menuTexts.push(text+'@'+Math.round(r.left)+','+Math.round(r.top));}"
-        + "var settingsPage=/settings|subscription|billing|account/.test(location.pathname.toLowerCase());"
-        + "var hints=0;"
-        + "for(var i=0;i<rowList.length;i++){var t=rowList[i].text.toLowerCase();"
-        + "if(/^(settings|notifications|appearance|privacy|subscription|billing|account|profile|usage|weekly usage|plan|language|theme|data|security)$/.test(t))hints++;"
-        + "if(t==='settings'&&rowList[i].r.top<150)settingsPage=true;}"
-        + "if(hints>=4)settingsPage=true;"
-        + "if(settingsPage){for(var i=0;i<rowList.length&&settingsTexts.length<48;i++)"
-        + "settingsTexts.push(rowList[i].text+'@'+Math.round(rowList[i].r.left)+','+Math.round(rowList[i].r.top));}"
-        + "function inOverlay(e,r){"
-        + "if(e.closest&&e.closest('[role=menu],[role=dialog],dialog,nav'))return true;"
-        + "var n=e;for(var a=0;a<8&&n;a++){try{var pos=getComputedStyle(n).position;"
-        + "if(pos==='fixed')return true;"
-        + "if(pos==='absolute'){var nr=n.getBoundingClientRect();"
-        + "if(nr.width>window.innerWidth*0.7&&nr.top>window.innerHeight*0.2)return true;}}catch(x){}"
-        + "n=n.parentElement;}"
-        + "/* bottom sheet area: exact menu labels live in lower half */"
-        + "return r.top>window.innerHeight*0.3;}"
-        + "for(var i=0;i<rowList.length;i++){var e=rowList[i].el,text=rowList[i].text,r=rowList[i].r;"
-        + "var low=text.toLowerCase();"
-        + "if(black(low))continue;"
-        + "if(!/subscription|usage|weekly|billing|\\bplan\\b|settings|account|profile|upgrade/.test(low))continue;"
-        + "if(!settingsPage&&!inOverlay(e,r))continue;"
-        + "var score=0;"
-        + "if(/^(usage|weekly usage)$/.test(low))score+=120;"
-        + "else if(/usage|weekly/.test(low))score+=95;"
-        + "if(/^subscription$/.test(low))score+=115;"
-        + "else if(/subscription|billing/.test(low))score+=90;"
-        + "if(/^\\bplan\\b|upgrade/.test(low))score+=80;"
-        + "if(low==='settings')score+=settingsPage?-50:110;"
-        + "else if(/settings/.test(low))score+=45;"
-        + "if(/^(account|profile)$/.test(low))score+=80;"
-        + "else if(/account|profile/.test(low))score+=45;"
-        + "if(text.length<=28)score+=10;"
-        + "cands.push({el:e,tag:'row:'+e.tagName.toLowerCase(),label:text.slice(0,60),href:'',score:score,role:settingsPage?'settings-row':'menu-row'});}"
-        + "var pics=document.querySelectorAll('video,canvas,img,[aria-label]');"
-        + "for(var i=0;i<pics.length&&!avatarPick;i++){var e=pics[i];"
-        + "var r=e.getBoundingClientRect();"
-        + "if(r.top<70&&r.left>80&&r.left<window.innerWidth-80&&r.width>=36&&r.width<=90&&r.height>=36&&r.height<=90){"
-        + "var aria=clean(e.getAttribute&&e.getAttribute('aria-label')||'');"
-        + "if(/back|chats|invite|more|share|react|reply/i.test(aria))continue;"
-        + "avatarPick={el:e.parentElement||e,label:'avatar '+(aria||e.tagName.toLowerCase())};}}"
-        + "cands.sort(function(a,b){return b.score-a.score;});"
-        + "var out=cands.slice(0,8).map(function(c){return {tag:c.tag,label:c.label,href:c.href,score:c.score,role:c.role};});"
-        + "function click(pick,stage){var el=pick.el;"
-        + "/* climb to the wide row container so the tap lands on the row,"
-        + "   not just its narrow text span */"
-        + "try{var n=el,bestEl=el;"
-        + "for(var a=0;a<6&&n;a++){var nr=n.getBoundingClientRect();"
-        + "if(nr.width>=180&&nr.height>=30&&nr.height<=96)bestEl=n;"
-        + "if(n.closest&&n.closest('button,a,[role=button],[role=menuitem],li')){bestEl=n.closest('button,a,[role=button],[role=menuitem],li');break;}"
-        + "n=n.parentElement;}"
-        + "el=bestEl;}catch(x){}"
-        + "try{el.scrollIntoView({block:'center'});}catch(x){}"
-        + "el.click();"
-        + "return JSON.stringify({clicked:true,stage:stage,label:pick.label.slice(0,48),href:pick.href||'',score:pick.score||0,candidates:out,inventory:inv,menuTexts:menuTexts,settingsTexts:settingsTexts});}"
-        + "var best=cands.length?cands[0]:null;"
-        + "var settingsPick=null;"
-        + "for(var i=0;i<cands.length;i++){if(cands[i].label.toLowerCase()==='settings'&&cands[i].score>=100){settingsPick=cands[i];break;}}"
-        + "if(settingsPage&&best&&best.score>=80)return click(best,'settings-subrow');"
-        + "if(!settingsPage&&settingsPick)return click(settingsPick,'settings-row');"
-        + "if(best&&best.score>=100)return click(best,'direct');"
-        + "if(STEP<=1&&morePick)return click(morePick,'more-menu');"
-        + "if(best&&best.score>=70)return click(best,'menu-row');"
-        + "if(settingsPage&&STEP<=4){"
-        + "/* usage row may be below the fold on the settings page */"
-        + "var sc=null,all=document.querySelectorAll('div,main,section');"
-        + "for(var i=0;i<all.length;i++){var e=all[i];"
-        + "if(e.scrollHeight>e.clientHeight+120&&e.clientHeight>200){"
-        + "if(!sc||e.scrollHeight>sc.scrollHeight)sc=e;}}"
-        + "if(sc){sc.scrollTop+=Math.round(sc.clientHeight*0.7);"
-        + "return JSON.stringify({clicked:true,stage:'settings-scroll',label:'scroll settings',href:'',score:0,candidates:out,inventory:inv,menuTexts:menuTexts,settingsTexts:settingsTexts});}"
-        + "window.scrollBy(0,Math.round(window.innerHeight*0.7));"
-        + "return JSON.stringify({clicked:true,stage:'settings-scroll',label:'scroll window',href:'',score:0,candidates:out,inventory:inv,menuTexts:menuTexts,settingsTexts:settingsTexts});}"
-        + "if(STEP===3&&morePick)return click(morePick,'more-menu-retry');"
-        + "if(STEP>=4&&avatarPick)return click(avatarPick,'avatar');"
-        + "if(best&&best.score>=45)return click(best,'menu-candidate');"
-        + "if(STEP>=5&&titlePick)return click(titlePick,'title-pill');"
-        + "return JSON.stringify({clicked:false,candidates:out,inventory:inv,menuTexts:menuTexts,settingsTexts:settingsTexts});"
-        + "}catch(e){return JSON.stringify({clicked:false,candidates:[],inventory:[],error:String(e&&e.message||e)});}})()";
+        String stage = step <= 1 ? "more" : step == 2 ? "settings"
+            : "usage";
+        return UsageNav.clickJs(stage);
     }
 
     // ---------- v18 session probe ----------

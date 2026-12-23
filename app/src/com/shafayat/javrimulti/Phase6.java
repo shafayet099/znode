@@ -40,7 +40,6 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.Executors;
 
 /**
  * v44 Phase 6 polish/security/reach. Bundled safe defaults:
@@ -86,6 +85,25 @@ public final class Phase6 {
         return diff == 0;
     }
 
+    /** PIN brute-force brake (v46): after 5 wrong tries, wait
+     *  30s; each further wrong try adds 30s, capped at 5 min.
+     *  Returns ms still to wait (0 = may try now). */
+    public static long pinLockoutMs(int failedTries, long lastFailAt,
+                                    long now) {
+        if (failedTries < 5 || lastFailAt <= 0) return 0;
+        long wait = Math.min(300_000L,
+            30_000L * (failedTries - 4));
+        return Math.max(0, lastFailAt + wait - now);
+    }
+
+    /** Shortcut labels must never be empty (Android throws). */
+    public static String shortcutLabel(String name, String fallback) {
+        String n = name == null ? "" : name.trim();
+        if (!n.isEmpty()) return n;
+        String f = fallback == null ? "" : fallback.trim();
+        return f.isEmpty() ? "znode" : f;
+    }
+
     public static boolean validPin(String pin) {
         return pin != null && pin.matches("\\d{4,8}");
     }
@@ -128,59 +146,53 @@ public final class Phase6 {
         return Phase7.migrationLabel(named, migrated, mismatch);
     }
 
-    /** Core strings only (settings/onboarding/home). Full UI
-     *  translation is deliberately not claimed. */
-    public static String t(String lang, String key) {
-        boolean bn = "bn".equals(lang);
-        switch (key) {
-            case "settings": return bn ? "সেটিংস" : "Settings";
-            case "app_lock": return bn ? "অ্যাপ লক" : "App lock";
-            case "appearance": return bn ? "থিম ও ভাষা" : "Appearance & language";
-            case "notifications": return bn ? "নোটিফিকেশন" : "Notifications";
-            case "shortcuts": return bn ? "শর্টকাট" : "Shortcuts";
-            case "health": return bn ? "লগইন ও স্টোরেজ" : "Login health & storage";
-            case "welcome": return bn ? "স্বাগতম গাইড" : "Welcome guide";
-            case "add_agent": return bn ? "এজেন্ট যোগ করুন" : "Add agent";
-            case "make_team": return bn ? "টিম বানান" : "Make team";
-            case "guides": return bn ? "গাইড" : "Guides";
-            case "downloads": return bn ? "ডাউনলোড" : "Downloads";
-            case "unlock": return bn ? "আনলক করুন" : "Unlock znode";
-            case "enter_pin": return bn ? "PIN দিন" : "Enter your PIN";
-            default: return key;
-        }
-    }
+    // ---------- appearance / font (English only, v46) ----------
 
-    public static String t(Context ctx, String key) {
-        return t(language(ctx), key);
-    }
-
-    // ---------- appearance / language / font ----------
-
+    /** Stored theme, normalised: legacy "light" (v44/v45)
+     *  becomes Nord; unknown values become Dark. */
     public static String themeMode(Context ctx) {
-        return prefs(ctx).getString("theme", "dark");
-    }
-    public static String language(Context ctx) {
-        return prefs(ctx).getString("language", "en");
+        return Theme.normalizeMode(prefs(ctx).getString("theme", "dark"));
     }
     public static float fontScale(Context ctx) {
         return prefs(ctx).getFloat("fontScale", 1f);
     }
 
-    public static boolean isLight(Context ctx) {
-        String mode = themeMode(ctx);
-        if ("light".equals(mode)) return true;
-        if ("system".equals(mode)) {
-            int night = ctx.getResources().getConfiguration().uiMode
-                & Configuration.UI_MODE_NIGHT_MASK;
-            return night != Configuration.UI_MODE_NIGHT_YES;
-        }
-        return false;
+    public static boolean systemNight(Context ctx) {
+        int night = ctx.getResources().getConfiguration().uiMode
+            & Configuration.UI_MODE_NIGHT_MASK;
+        return night == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    /** Palette actually painted right now: "dark" or "nord". */
+    public static String resolvedTheme(Context ctx) {
+        return Theme.resolveMode(themeMode(ctx), systemNight(ctx));
+    }
+
+    public static boolean isNord(Context ctx) {
+        return Theme.NORD.equals(resolvedTheme(ctx));
+    }
+
+    public static boolean isSakuga(Context ctx) {
+        return Theme.SAKUGA.equals(resolvedTheme(ctx));
+    }
+
+    /** v54 in-app "Reduce effects" (Appearance, persisted):
+     *  Sakuga press translate only, no burst/SFX/spring. The
+     *  system animator-duration-scale=0 setting is respected
+     *  separately via Theme.reducedMotion. */
+    public static boolean reduceEffects(Context ctx) {
+        try {
+            return prefs(ctx).getBoolean("reduceEffects", false);
+        } catch (Throwable e) { return false; }
+    }
+    public static void setReduceEffects(Context ctx, boolean on) {
+        prefs(ctx).edit().putBoolean("reduceEffects", on).apply();
     }
 
     /** Apply palette before activities load their static colours.
      *  Called from ZnodeApp.onCreate in every process. */
     public static void applyTheme(Context ctx) {
-        try { Theme.apply(isLight(ctx)); } catch (Throwable ignored) { }
+        try { Theme.apply(resolvedTheme(ctx)); } catch (Throwable ignored) { }
     }
 
     /** Font-size setting layered on the system font scale. */
@@ -197,8 +209,37 @@ public final class Phase6 {
 
     // ---------- app lock ----------
 
-    private static long backgroundAt = 0;
     private static boolean lockShowing = false;
+    // v55 sweep: if the lock dialog's activity dies (recreate /
+    // process pressure) the static flag must not stick and
+    // silently disable locking on the next activity.
+    private static java.lang.ref.WeakReference<Activity>
+        lockOwner = null;
+    private static android.app.Dialog lockDialog = null;
+    // v47 shared lock session across processes: persisted stamps
+    // (commit, so a slot process sees Main's unlock immediately).
+    private static long internalNavAt = 0;
+    public static void noteInternalNav() {
+        internalNavAt = System.currentTimeMillis();
+    }
+    // Foreground state for notification suppression (existing
+    // team notifications only; no new types).
+    private static boolean appForeground = false;
+    private static String foregroundTeamId = "";
+    private static int foregroundSlot = 0;
+    public static void setForeground(boolean fg, String teamId) {
+        appForeground = fg;
+        foregroundTeamId = fg && teamId != null ? teamId : "";
+        if (!fg) foregroundSlot = 0;
+    }
+    public static boolean appForeground() { return appForeground; }
+    /** v57: agent page currently on screen (0 = home/team/none),
+     *  for MuseWebEngine same-surface notification suppression. */
+    public static void setForegroundSlot(int slot) {
+        foregroundSlot = slot;
+        if (slot > 0) appForeground = true;
+    }
+    public static int foregroundSlot() { return foregroundSlot; }
 
     public static boolean lockEnabled(Context ctx) {
         return prefs(ctx).getBoolean("lockEnabled", false)
@@ -211,8 +252,24 @@ public final class Phase6 {
         return prefs(ctx).getInt("lockTimeoutMin", 1) * 60_000L;
     }
 
-    public static void noteBackground() {
-        backgroundAt = System.currentTimeMillis();
+    /** True when the lock dialog is (or is about to be) up, so
+     *  delayed onboarding/deep-link UI must not cover it. */
+    public static boolean lockDue(Context ctx) {
+        SharedPreferences p = prefs(ctx);
+        return lockShowing || V47.lockDue(lockEnabled(ctx),
+            p.getLong("lockBackgroundAt", 0),
+            p.getLong("lockLastUnlockAt", 0),
+            System.currentTimeMillis(), lockTimeoutMs(ctx),
+            internalNavAt);
+    }
+
+    public static void noteBackground(Context ctx) {
+        if (ctx == null) return;
+        // Internal Main<->Agent navigation pauses one activity
+        // while the next resumes: that is not backgrounding.
+        if (System.currentTimeMillis() - internalNavAt < 2500L) return;
+        prefs(ctx).edit().putLong("lockBackgroundAt",
+            System.currentTimeMillis()).commit();
     }
 
     public static boolean biometricAvailable(Context ctx) {
@@ -234,16 +291,31 @@ public final class Phase6 {
     /** Show lock if due. Safe to call from every activity resume;
      *  one dialog at a time, PIN always works, biometric optional. */
     public static void maybeLock(Activity act) {
-        if (act == null || act.isFinishing() || act.isDestroyed()
-                || lockShowing) return;
-        if (!shouldLock(lockEnabled(act), backgroundAt,
-                System.currentTimeMillis(), lockTimeoutMs(act))) return;
+        if (act == null || act.isFinishing() || act.isDestroyed())
+            return;
+        if (lockShowing) {
+            Activity owner = lockOwner == null ? null
+                : lockOwner.get();
+            if (owner != null && !owner.isFinishing()
+                    && !owner.isDestroyed()
+                    && lockDialog != null && lockDialog.isShowing())
+                return;
+            // Stale lock from a dead activity: clear and re-lock.
+            try {
+                if (lockDialog != null) lockDialog.dismiss();
+            } catch (Throwable ignored) { }
+            lockShowing = false;
+            lockOwner = null;
+            lockDialog = null;
+            V55.countSweepFix();
+        }
+        if (!lockDue(act)) return;
         lockShowing = true;
         LinearLayout col = new LinearLayout(act);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(act, 20), dp(act, 16), dp(act, 20), dp(act, 8));
         TextView hint = new TextView(act);
-        hint.setText(t(act, "enter_pin"));
+        hint.setText("Enter your PIN");
         hint.setTextColor(Theme.MUTED);
         hint.setTextSize(14);
         col.addView(hint);
@@ -251,18 +323,19 @@ public final class Phase6 {
         pin.setInputType(InputType.TYPE_CLASS_NUMBER
             | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         pin.setHint("••••");
-        pin.setContentDescription(t(act, "enter_pin"));
+        pin.setContentDescription("Enter your PIN");
         Ui.styleInput(pin);
         col.addView(pin);
 
         AlertDialog[] holder = new AlertDialog[1];
         Runnable unlock = () -> {
-            backgroundAt = System.currentTimeMillis();
+            prefs(act).edit().putLong("lockLastUnlockAt",
+                System.currentTimeMillis()).commit();
             lockShowing = false;
             if (holder[0] != null) holder[0].dismiss();
         };
         AlertDialog.Builder b = Ui.builder(act)
-            .setTitle(t(act, "unlock"))
+            .setTitle("Unlock znode")
             .setView(col)
             .setCancelable(false)
             .setPositiveButton("Unlock", null);
@@ -271,20 +344,37 @@ public final class Phase6 {
         }
         AlertDialog dialog = b.create();
         holder[0] = dialog;
+        lockOwner = new java.lang.ref.WeakReference<>(act);
+        lockDialog = dialog;
         dialog.setOnShowListener(d -> {
             Ui.styleDialog(dialog);
             Button ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
             if (ok != null) {
                 ok.setMinHeight(dp(act, 52));
                 ok.setOnClickListener(v -> {
-                    String entered = pin.getText().toString().trim();
                     SharedPreferences p = prefs(act);
+                    long wait = pinLockoutMs(
+                        p.getInt("pinFails", 0),
+                        p.getLong("pinLastFailAt", 0),
+                        System.currentTimeMillis());
+                    if (wait > 0) {
+                        // Inline: TopToast hides behind dialogs.
+                        pin.setError("Too many wrong PINs — wait "
+                            + ((wait + 999) / 1000) + "s");
+                        return;
+                    }
+                    String entered = pin.getText().toString().trim();
                     if (pinMatches(p.getString("pinSalt", ""),
                             p.getString("pinHash", ""), entered)) {
+                        p.edit().putInt("pinFails", 0).apply();
                         unlock.run();
                     } else {
+                        p.edit().putInt("pinFails",
+                                p.getInt("pinFails", 0) + 1)
+                            .putLong("pinLastFailAt",
+                                System.currentTimeMillis()).apply();
                         pin.setText("");
-                        TopToast.show(act, "Wrong PIN — try again", false);
+                        pin.setError("Wrong PIN — try again");
                     }
                 });
             }
@@ -297,21 +387,24 @@ public final class Phase6 {
             if (biometricEnabled(act) && biometricAvailable(act))
                 promptBiometric(act, unlock);
         });
-        dialog.setOnDismissListener(d -> lockShowing = false);
+        dialog.setOnDismissListener(d -> {
+            lockShowing = false;
+            lockOwner = null;
+            lockDialog = null;
+        });
         dialog.show();
     }
 
     private static void promptBiometric(Activity act, Runnable unlock) {
         try {
             BiometricPrompt prompt = new BiometricPrompt.Builder(act)
-                .setTitle(t(act, "unlock"))
+                .setTitle("Unlock znode")
                 .setSubtitle("Use fingerprint or face, or enter your PIN")
-                .setNegativeButton("Use PIN",
-                    Executors.newSingleThreadExecutor(),
+                .setNegativeButton("Use PIN", act.getMainExecutor(),
                     (dialog, which) -> { })
                 .build();
             prompt.authenticate(new CancellationSignal(),
-                Executors.newSingleThreadExecutor(),
+                act.getMainExecutor(),
                 new BiometricPrompt.AuthenticationCallback() {
                     @Override public void onAuthenticationSucceeded(
                             BiometricPrompt.AuthenticationResult result) {
@@ -333,8 +426,8 @@ public final class Phase6 {
             .putString("pinSalt", salt.toString())
             .putString("pinHash", pinHash(salt.toString(), pin))
             .putBoolean("lockEnabled", true)
-            .apply();
-        backgroundAt = System.currentTimeMillis();
+            .putLong("lockLastUnlockAt", System.currentTimeMillis())
+            .commit();
         if (done != null) done.run();
     }
 
@@ -366,10 +459,25 @@ public final class Phase6 {
                                   String teamName, String text,
                                   boolean blocked) {
         if (ctx == null || !notificationsEnabled(ctx)) return;
+        boolean sameTeam = appForeground && teamId != null
+            && teamId.equals(foregroundTeamId);
+        if (V47.notifySuppress(appForeground, sameTeam, blocked)) {
+            Diagnostics.log("notify suppressed foreground blocked="
+                + blocked + " sameTeam=" + sameTeam);
+            return;
+        }
         try {
             NotificationManager nm = (NotificationManager)
                 ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm == null) return;
+            if (nm == null || !nm.areNotificationsEnabled()) return;
+            if (Build.VERSION.SDK_INT >= 33
+                    && ctx.checkSelfPermission(
+                        "android.permission.POST_NOTIFICATIONS")
+                        != android.content.pm.PackageManager
+                            .PERMISSION_GRANTED) {
+                Diagnostics.log("notify blocked code=permission");
+                return;
+            }
             boolean quiet = inQuietNow(ctx);
             String channel = quiet ? "znode_team_quiet" : "znode_team";
             nm.createNotificationChannel(new NotificationChannel(
@@ -437,8 +545,8 @@ public final class Phase6 {
                 i.setAction(Intent.ACTION_VIEW);
                 i.putExtra("openSlot", s);
                 list.add(new ShortcutInfo.Builder(ctx, "agent_" + s)
-                    .setShortLabel(store.name(s))
-                    .setLongLabel("Open " + store.name(s))
+                    .setShortLabel(shortcutLabel(store.name(s), "Agent " + s))
+                    .setLongLabel("Open " + shortcutLabel(store.name(s), "Agent " + s))
                     .setIcon(Icon.createWithResource(ctx,
                         R.mipmap.ic_launcher))
                     .setIntent(i)
@@ -458,8 +566,8 @@ public final class Phase6 {
                     i.putExtra("openTab", "team");
                     i.putExtra("openTeamId", id);
                     list.add(new ShortcutInfo.Builder(ctx, "team_" + id)
-                        .setShortLabel(name)
-                        .setLongLabel("Open team " + name)
+                        .setShortLabel(shortcutLabel(name, "Team"))
+                        .setLongLabel("Open team " + shortcutLabel(name, "Team"))
                         .setIcon(Icon.createWithResource(ctx,
                             R.mipmap.ic_launcher))
                         .setIntent(i)
@@ -552,15 +660,26 @@ public final class Phase6 {
         try { f.delete(); } catch (Throwable ignored) { }
     }
 
+    private static void deleteContents(File dir) {
+        if (dir == null) return;
+        File[] kids = dir.listFiles();
+        if (kids != null) for (File k : kids) deleteTree(k);
+    }
+
     /** Clear caches only — cookies/logins/local storage untouched. */
     public static long clearCaches(Context ctx, int slot) {
         long freed = 0;
         try {
+            // Contents only: deleting the cache dir itself can
+            // break later getCacheDir() callers (v46 audit).
             File cache = ctx.getCacheDir();
             freed += dirSize(cache);
-            deleteTree(cache);
+            deleteContents(cache);
             File ext = ctx.getExternalCacheDir();
-            if (ext != null) { freed += dirSize(ext); deleteTree(ext); }
+            if (ext != null) {
+                freed += dirSize(ext);
+                deleteContents(ext);
+            }
             if (slot >= 1) {
                 for (File f : slotWebDirs(ctx, slot))
                     freed += deleteCacheDirs(f);
@@ -616,8 +735,15 @@ public final class Phase6 {
         b.setTextSize(15);
         b.setMinHeight(dp(act, 52));
         b.setContentDescription(label);
-        b.setBackground(Ui.ripple(act,
-            Ui.rounded(act, Theme.CARD, 16, Theme.BORDER)));
+        if (SakugaUi.on()) {
+            b.setBackground(SakugaUi.panel(act, Theme.SAKUGA_CARD));
+            b.setPadding(dp(act, 16), dp(act, 12), dp(act, 21),
+                dp(act, 17));
+            SakugaUi.attachPressOnly(b);
+        } else {
+            b.setBackground(Ui.ripple(act,
+                Ui.rounded(act, Theme.CARD, 16, Theme.BORDER)));
+        }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -717,7 +843,7 @@ public final class Phase6 {
                     })
                     .setNegativeButton("Cancel", null).show()));
         }
-        holder[0] = sheet(act, t(act, "app_lock"),
+        holder[0] = sheet(act, "App lock",
             "PIN + optional fingerprint/face", col);
     }
 
@@ -747,11 +873,11 @@ public final class Phase6 {
                 String a = pin.getText().toString().trim();
                 String b = again.getText().toString().trim();
                 if (!validPin(a)) {
-                    TopToast.show(act, "PIN must be 4–8 digits", false);
+                    pin.setError("PIN must be 4–8 digits");
                     return;
                 }
                 if (!a.equals(b)) {
-                    TopToast.show(act, "PINs do not match", false);
+                    again.setError("PINs do not match");
                     return;
                 }
                 setPin(act, a, done);
@@ -763,40 +889,35 @@ public final class Phase6 {
 
     public static void showAppearanceSheet(Activity act) {
         LinearLayout col = column(act);
-        col.addView(body(act, "Theme: " + themeMode(act)
-            + " · Language: " + ("bn".equals(language(act))
-                ? "বাংলা (core labels)" : "English")
+        col.addView(body(act, "Theme: " + Theme.modeLabel(themeMode(act))
+            + (Theme.SYSTEM.equals(themeMode(act))
+                ? " (now " + Theme.modeLabel(resolvedTheme(act)) + ")"
+                : "")
             + " · Font: " + Math.round(fontScale(act) * 100) + "%"));
-        col.addView(body(act, "Theme/font apply fully after znode "
-            + "restarts (pages already open keep their colours). "
-            + "Bangla covers core settings/onboarding labels; "
-            + "agent chats stay as Muse shows them."));
+        col.addView(body(act, "Dark is the znode logo palette. "
+            + "Nord is a soft light theme. Sakuga \u00b7 Ocean Soda "
+            + "is a manga-panel theme with soda paper, ink borders "
+            + "and coral/ocean accents. System follows your "
+            + "phone: dark mode \u2192 Dark, light mode \u2192 Nord. "
+            + "Picking a theme applies it right away."));
         android.app.Dialog[] holder = new android.app.Dialog[1];
-        col.addView(action(act, "Theme: dark / light / system", v -> {
-            String[] labels = {"Dark", "Light", "System"};
-            String[] vals = {"dark", "light", "system"};
+        col.addView(action(act,
+            "Theme: Dark / Nord / Sakuga \u00b7 Ocean Soda / System",
+            v -> {
+            String[] labels = {"Dark", "Nord (soft light)",
+                "Sakuga \u00b7 Ocean Soda",
+                "System (Dark / Nord)"};
+            String[] vals = {Theme.DARK, Theme.NORD, Theme.SAKUGA,
+                Theme.SYSTEM};
             int cur = 0;
             for (int i = 0; i < vals.length; i++)
                 if (vals[i].equals(themeMode(act))) cur = i;
             pick(act, "Theme", labels, cur, which -> {
                 prefs(act).edit().putString("theme", vals[which]).apply();
                 applyTheme(act);
-                TopToast.show(act,
-                    "Theme saved — restart znode to apply everywhere",
-                    false);
                 if (holder[0] != null) holder[0].dismiss();
-                showAppearanceSheet(act);
+                act.recreate();
             });
-        }));
-        col.addView(action(act, "Language: English / বাংলা", v -> {
-            String[] labels = {"English", "বাংলা (core labels)"};
-            pick(act, "Language", labels,
-                "bn".equals(language(act)) ? 1 : 0, which -> {
-                    prefs(act).edit().putString("language",
-                        which == 1 ? "bn" : "en").apply();
-                    if (holder[0] != null) holder[0].dismiss();
-                    act.recreate();
-                });
         }));
         col.addView(action(act, "Font size", v -> {
             String[] labels = {"Small 90%", "Normal 100%",
@@ -811,20 +932,100 @@ public final class Phase6 {
                 act.recreate();
             });
         }));
-        holder[0] = sheet(act, t(act, "appearance"),
-            "Dark/light/system, English/বাংলা, font size", col);
+        // v54 Reduce effects toggle (persisted; Sakuga motion).
+        LinearLayout fxRow = new LinearLayout(act);
+        fxRow.setOrientation(LinearLayout.HORIZONTAL);
+        fxRow.setGravity(Gravity.CENTER_VERTICAL);
+        fxRow.setMinimumHeight(dp(act, 56));
+        fxRow.setPadding(dp(act, 16), dp(act, 10), dp(act, 16),
+            dp(act, 10));
+        if (SakugaUi.on())
+            fxRow.setBackground(SakugaUi.panel(act,
+                Theme.SAKUGA_CARD));
+        LinearLayout fxTexts = new LinearLayout(act);
+        fxTexts.setOrientation(LinearLayout.VERTICAL);
+        fxTexts.setLayoutParams(new LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView fxTitle = new TextView(act);
+        fxTitle.setText("Reduce effects");
+        fxTitle.setTextColor(Theme.TEXT);
+        fxTitle.setTextSize(16);
+        fxTexts.addView(fxTitle);
+        TextView fxSub = new TextView(act);
+        fxSub.setText("Sakuga buttons press only \u2014 no burst, "
+            + "sound-effect pop or spring. Your phone's animator "
+            + "setting is always respected too.");
+        fxSub.setTextColor(Theme.MUTED);
+        fxSub.setTextSize(13);
+        fxSub.setLineSpacing(0, 1.3f);
+        fxTexts.addView(fxSub);
+        fxRow.addView(fxTexts);
+        android.widget.Switch fxSwitch = new android.widget.Switch(act);
+        fxSwitch.setChecked(reduceEffects(act));
+        Ui.styleSwitch(fxSwitch);
+        fxSwitch.setContentDescription("Reduce effects");
+        fxSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            setReduceEffects(act, checked);
+            TopToast.show(act, checked
+                ? "Reduce effects on \u2014 press only"
+                : "Reduce effects off \u2014 full Sakuga motion",
+                false);
+        });
+        fxRow.addView(fxSwitch);
+        fxRow.setOnClickListener(v ->
+            fxSwitch.setChecked(!fxSwitch.isChecked()));
+        LinearLayout.LayoutParams fxLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        fxLp.setMargins(0, dp(act, 6), 0, 0);
+        fxRow.setLayoutParams(fxLp);
+        col.addView(fxRow);
+        holder[0] = sheet(act, "Appearance",
+            "Dark / Nord / Sakuga \u00b7 Ocean Soda / System theme, "
+            + "font size, reduce effects", col);
     }
 
     public static void showNotificationsSheet(Activity act) {
         LinearLayout col = column(act);
-        col.addView(body(act, "Team finished/blocked notifications, "
+        boolean androidPerm = Build.VERSION.SDK_INT < 33
+            || act.checkSelfPermission(
+                "android.permission.POST_NOTIFICATIONS")
+                == android.content.pm.PackageManager
+                    .PERMISSION_GRANTED;
+        col.addView(body(act, "Team finished/blocked + agent question/approval/finished notifications (generic text only, tap opens exact chat; znode never approves or answers), "
             + "grouped together. Badge count: " + badgeCount(act)
-            + " (launcher permitting)."));
+            + " (launcher permitting)."
+            + (notificationsEnabled(act) && !androidPerm
+                ? "\nAndroid notification permission is OFF, so "
+                    + "nothing can show yet — tap the row below "
+                    + "to allow it."
+                : "")));
         android.app.Dialog[] holder = new android.app.Dialog[1];
         col.addView(action(act, "Team notifications: "
-            + (notificationsEnabled(act) ? "on" : "off"), v -> {
+            + (notificationsEnabled(act)
+                ? (androidPerm ? "on"
+                    : "on (Android permission off — tap to allow)")
+                : "off"), v -> {
+                if (notificationsEnabled(act) && !androidPerm
+                        && Build.VERSION.SDK_INT >= 33) {
+                    act.requestPermissions(new String[]{
+                        "android.permission.POST_NOTIFICATIONS"},
+                        4711);
+                    if (holder[0] != null) holder[0].dismiss();
+                    showNotificationsSheet(act);
+                    return;
+                }
+                boolean turningOn = !notificationsEnabled(act);
                 prefs(act).edit().putBoolean("notifEnabled",
-                    !notificationsEnabled(act)).apply();
+                    turningOn).apply();
+                if (turningOn && Build.VERSION.SDK_INT >= 33
+                        && act.checkSelfPermission(
+                            "android.permission.POST_NOTIFICATIONS")
+                            != android.content.pm.PackageManager
+                                .PERMISSION_GRANTED) {
+                    act.requestPermissions(new String[]{
+                        "android.permission.POST_NOTIFICATIONS"}, 4711);
+                }
                 if (holder[0] != null) holder[0].dismiss();
                 showNotificationsSheet(act);
             }));
@@ -860,7 +1061,7 @@ public final class Phase6 {
             if (holder[0] != null) holder[0].dismiss();
             showNotificationsSheet(act);
         }));
-        holder[0] = sheet(act, t(act, "notifications"),
+        holder[0] = sheet(act, "Notifications",
             "Grouped, quiet-hours aware", col);
     }
 
@@ -904,7 +1105,7 @@ public final class Phase6 {
                 }));
             }
         }
-        holder[0] = sheet(act, t(act, "shortcuts"),
+        holder[0] = sheet(act, "Shortcuts",
             "Agents and teams from the home screen", col);
     }
 
@@ -938,7 +1139,7 @@ public final class Phase6 {
                     }).start();
                 })
                 .setNegativeButton("Cancel", null).show()));
-        holder[0] = sheet(act, t(act, "health"),
+        holder[0] = sheet(act, "Login health & storage",
             "Per-agent login state and storage", col);
     }
 
@@ -965,12 +1166,10 @@ public final class Phase6 {
     }
 
     public static void showOnboarding(Activity act, Runnable addAgent) {
-        boolean bn = "bn".equals(language(act));
         LinearLayout col = column(act);
-        col.addView(body(act, bn
-            ? "znode-এ স্বাগতম। এক অ্যাপে সর্বোচ্চ ৬টি Muse অ্যাকাউন্ট।"
-            : "Welcome to znode — up to 6 Muse accounts in one app, "
-                + "each kept apart, with team chats between them."));
+        col.addView(body(act, "Welcome to znode — up to 6 Muse "
+            + "accounts in one app, each kept apart, with team "
+            + "chats between them."));
         col.addView(body(act, "1. Tap + → Add agent, sign in with "
             + "email + code (Google sign-in is blocked in in-app "
             + "browsers).\n"
@@ -980,17 +1179,21 @@ public final class Phase6 {
             + "4. Everything is free, on this phone only. "
             + "Guides in Settings explain the rest."));
         android.app.Dialog[] holder = new android.app.Dialog[1];
-        col.addView(action(act, t(act, "add_agent"), v -> {
+        col.addView(action(act, "Add agent", v -> {
             prefs(act).edit().putBoolean("onboardingSeen", true).apply();
             if (holder[0] != null) holder[0].dismiss();
             if (addAgent != null) addAgent.run();
         }));
-        col.addView(action(act, bn ? "পরে" : "Later", v -> {
+        col.addView(action(act, "Later", v -> {
             prefs(act).edit().putBoolean("onboardingSeen", true).apply();
             if (holder[0] != null) holder[0].dismiss();
         }));
-        holder[0] = sheet(act, t(act, "welcome"),
+        holder[0] = sheet(act, "Welcome guide",
             "Free · no server · install-over updates keep logins", col);
+        // Any dismissal (Back/outside tap) counts as seen, so a
+        // fresh user is not re-nagged every cold start.
+        holder[0].setOnDismissListener(d ->
+            prefs(act).edit().putBoolean("onboardingSeen", true).apply());
     }
 
 }

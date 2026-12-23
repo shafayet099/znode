@@ -62,6 +62,11 @@ public final class DownloadBubble {
     private final FrameLayout overlay;
     private final int bottomDp;
     private long forceShowUntil = 0L;
+    // v51: pending tap feedback — bubble shows the instant a
+    // download tap lands, before the entry is even created, so
+    // no tap ever looks like nothing happened.
+    private long pendingUntil = 0L;
+    private String pendingName = "";
     private long syntheticUntil = 0L;
     private String syntheticEntryId = "";
     private boolean pulseRunning = false;
@@ -90,13 +95,19 @@ public final class DownloadBubble {
         this.bottomDp = bottomDp;
 
         bubble = new FrameLayout(act);
-        GradientDrawable bg = new GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            new int[]{Theme.ACCENT_PALE, Theme.ACCENT_SOFT});
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setStroke(dp(1), Color.argb(160, 255, 255, 255));
-        bubble.setBackground(bg);
-        bubble.setElevation(dp(14));
+        if (SakugaUi.on()) {
+            bubble.setBackground(SakugaUi.buttonPanel(act,
+                Theme.SAKUGA_CORAL));
+            bubble.setElevation(0);
+        } else {
+            GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{Theme.BUBBLE_A, Theme.BUBBLE_B});
+            bg.setShape(GradientDrawable.OVAL);
+            bg.setStroke(dp(1), Theme.BORDER);
+            bubble.setBackground(bg);
+            bubble.setElevation(dp(14));
+        }
         bubble.setTranslationZ(dp(14));
         bubble.setContentDescription("Downloads");
         FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(dp(54), dp(54));
@@ -111,17 +122,17 @@ public final class DownloadBubble {
         // arc substitute; indeterminate while total unknown.
         ring.setMax(100);
         ring.setProgressTintList(
-            android.content.res.ColorStateList.valueOf(Color.WHITE));
+            android.content.res.ColorStateList.valueOf(Theme.ON_BUBBLE));
         ring.setProgressBackgroundTintList(
             android.content.res.ColorStateList.valueOf(
-                Color.argb(70, 255, 255, 255)));
+                (Theme.ON_BUBBLE & 0x00FFFFFF) | 0x46000000));
         FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(dp(34), dp(4));
         rlp.gravity = Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM;
         rlp.setMargins(0, 0, 0, dp(9));
         ring.setLayoutParams(rlp);
         bubble.addView(ring);
 
-        glyphIcon = Icons.view(act, R.drawable.ic_download_bold, Color.WHITE, 28);
+        glyphIcon = Icons.view(act, R.drawable.ic_download_bold, Theme.ON_BUBBLE, 28);
         FrameLayout.LayoutParams gilp = new FrameLayout.LayoutParams(dp(28), dp(28));
         gilp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         gilp.setMargins(0, dp(5), 0, 0);
@@ -130,12 +141,14 @@ public final class DownloadBubble {
         glyph = new TextView(act);
         glyph.setText("");
         glyph.setVisibility(View.GONE);
-        glyph.setTextSize(10);
+        glyph.setTextSize(12); // v58: 12sp floor all themes
+        glyph.setSingleLine(true);
         glyph.setTypeface(Typeface.DEFAULT_BOLD);
-        glyph.setTextColor(Color.WHITE);
+        glyph.setTextColor(Theme.ON_BUBBLE);
         glyph.setGravity(Gravity.CENTER);
         FrameLayout.LayoutParams glp = new FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, dp(14));
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT);
         glp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
         glp.setMargins(0, 0, 0, dp(3));
         glyph.setLayoutParams(glp);
@@ -159,12 +172,17 @@ public final class DownloadBubble {
 
         panel = new LinearLayout(act);
         panel.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable pbg = new GradientDrawable();
-        pbg.setCornerRadius(dp(18));
-        pbg.setColor(Theme.CARD);
-        pbg.setStroke(dp(1), Theme.BORDER);
-        panel.setBackground(pbg);
-        panel.setElevation(dp(26));
+        if (SakugaUi.on()) {
+            panel.setBackground(SakugaUi.panelCard(act));
+            panel.setElevation(0);
+        } else {
+            GradientDrawable pbg = new GradientDrawable();
+            pbg.setCornerRadius(dp(18));
+            pbg.setColor(Theme.CARD);
+            pbg.setStroke(dp(1), Theme.BORDER);
+            panel.setBackground(pbg);
+            panel.setElevation(dp(26));
+        }
         panel.setTranslationZ(dp(26));
         panel.setPadding(dp(12), dp(10), dp(12), dp(8));
         // v30 small screens: 290dp panel overflowed <314dp-wide
@@ -201,6 +219,7 @@ public final class DownloadBubble {
         all.setTypeface(Typeface.DEFAULT_BOLD);
         all.setTextColor(Theme.ACCENT_LIGHT);
         all.setGravity(Gravity.CENTER);
+        all.setMinHeight(dp(48));
         all.setPadding(0, dp(8), 0, dp(4));
         all.setOnClickListener(v -> {
             panelOpen = false;
@@ -251,6 +270,44 @@ public final class DownloadBubble {
     /** Immediate event path (download start/done/fail in this
      *  process): do not wait for the poll, and keep the bubble up
      *  for the short stay even if the file finished instantly. */
+    /** v51 immediate tap feedback (<=500ms rule): show the
+     *  downloading bubble NOW; the real entry replaces this
+     *  pending state on the next refresh. */
+    /** v52: bubble must be topmost in the CURRENT activity
+     *  overlay (warm switch rebuilds UI; a stale z-order could
+     *  hide it under the WebView). */
+    private void ensureOnTop() {
+        try {
+            if (bubble.getParent() == overlay) {
+                bubble.bringToFront();
+                panel.bringToFront();
+                overlay.requestLayout();
+            } else {
+                Diagnostics.log("download bubble wrong-parent"
+                    + " activity="
+                    + act.getClass().getSimpleName());
+                overlay.addView(bubble);
+                overlay.addView(panel);
+                bubble.bringToFront();
+                panel.bringToFront();
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    public void pokePending(String name) {
+        handler.post(() -> {
+            if (act.isFinishing() || act.isDestroyed()) return;
+            ensureOnTop();
+            dismissedSig = "";
+            dismissedActiveId = "";
+            pendingName = name == null ? "" : name;
+            pendingUntil = System.currentTimeMillis() + 4000L;
+            forceShowUntil = Math.max(forceShowUntil, pendingUntil);
+            if (!running) start();
+            else refresh();
+        });
+    }
+
     public void poke(String reason) {
         handler.post(() -> {
             if (act.isFinishing() || act.isDestroyed()) return;
@@ -360,7 +417,10 @@ public final class DownloadBubble {
                             + latest.finished + ":" + latestStatus)));
             // v30: forceShow with no entries at all (poke after the
             // entry was deleted) showed a red-X "failed" bubble.
+            if (active != null) pendingUntil = 0L;
+            boolean pending = active == null && now < pendingUntil;
             boolean show = !dismissed && (active != null || synthetic
+                || pending
                 || panelOpen
                 || (latestFinish > 0
                     && now - latestFinish < stayMs(latestStatus))
@@ -380,7 +440,14 @@ public final class DownloadBubble {
             }
             boolean wasHidden = bubble.getVisibility() != View.VISIBLE;
             if (wasHidden) {
+                ensureOnTop();
                 bubble.setVisibility(View.VISIBLE);
+                bubble.post(() -> Diagnostics.log(
+                    "download bubble verified activity="
+                    + act.getClass().getSimpleName()
+                    + " shown=" + bubble.isShown()
+                    + " w=" + bubble.getWidth()
+                    + " h=" + bubble.getHeight()));
                 if (Theme.reducedMotion(act)) {
                     bubble.setScaleX(1f); bubble.setScaleY(1f);
                     bubble.setAlpha(1f);
@@ -396,16 +463,17 @@ public final class DownloadBubble {
                     + act.getClass().getSimpleName()
                     + " bottomDp=" + bottomDp
                     + " status=" + (active != null ? "downloading"
+                        : pending ? "pending-tap"
                         : synthetic ? "synthetic-downloading" : latestStatus)
-                    + " name=" + (shown == null ? "" : shown.name)
-                    + " icon=" + (active != null || synthetic
+                    + " name=" + (shown == null ? pendingName : shown.name)
+                    + " icon=" + (active != null || synthetic || pending
                         ? "download_bold"
                         : "done".equals(latestStatus)
                             ? "check_bold" : "x_bold"));
             }
             bubble.bringToFront();
             if (panelOpen) panel.bringToFront();
-            if (active != null || synthetic) {
+            if (active != null || synthetic || pending) {
                 int pct = active != null && active.total > 0
                     ? (int) Math.min(100, active.downloaded * 100 / active.total)
                     : -1;
@@ -448,6 +516,11 @@ public final class DownloadBubble {
             if (panelOpen) rebuildPanel(entries);
         } catch (Throwable t) {
             Diagnostics.log("download bubble refresh failed: " + t);
+            // v52: pending tap feedback must survive meta failure.
+            if (System.currentTimeMillis() < pendingUntil) {
+                ensureOnTop();
+                bubble.setVisibility(View.VISIBLE);
+            }
         }
     }
 
@@ -481,12 +554,13 @@ public final class DownloadBubble {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(4), dp(8), dp(4), dp(8));
+        row.setMinimumHeight(dp(48));
 
         FrameLayout icon = new FrameLayout(act);
         // v26: same bold download glyph as the bubble for every
         // file — no separate APK-text / file-icon variant.
         ImageView fileIcon = Icons.view(act, R.drawable.ic_download_bold,
-            Color.WHITE, 22);
+            Theme.ON_SOFT, 22);
         FrameLayout.LayoutParams filp = new FrameLayout.LayoutParams(dp(22), dp(22));
         filp.gravity = Gravity.CENTER;
         fileIcon.setLayoutParams(filp);
@@ -512,7 +586,7 @@ public final class DownloadBubble {
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(name);
         TextView status = new TextView(act);
-        status.setTextSize(11);
+        status.setTextSize(12);
         status.setTextColor(Theme.MUTED);
         status.setMaxLines(1);
         status.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -528,6 +602,7 @@ public final class DownloadBubble {
                     + (e.isApk() ? " • tap to install" : " • tap to open"));
                 break;
             case "failed":
+                status.setTextColor(Theme.DANGER);
                 status.setText("Failed"
                     + (e.error.isEmpty() ? "" : ": " + e.error)
                     + " • tap to retry");
@@ -544,7 +619,7 @@ public final class DownloadBubble {
             if (e.total > 0) bar.setProgress(
                 (int) Math.min(100, e.downloaded * 100 / e.total));
             bar.setProgressTintList(
-                android.content.res.ColorStateList.valueOf(Theme.ACCENT_SOFT));
+                android.content.res.ColorStateList.valueOf(Theme.ACCENT));
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(4));
             blp.setMargins(0, dp(5), 0, 0);

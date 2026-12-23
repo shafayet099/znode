@@ -9,7 +9,7 @@ intact. Never uninstall first.
 | | Gradle (primary) | Manual fallback |
 |---|---|---|
 | Command | `./gradlew :app:packageReleaseApk` | `bash app/build.sh` |
-| Output | `znode-v45.apk` (project root) | `znode.apk` (project root) |
+| Output | `znode-v58.apk` (project root) | `znode.apk` (project root) |
 | Toolchain | Gradle 8.7 wrapper, AGP 8.5.2, JDK 17, SDK/build-tools 34 | JDK 17 + Android SDK 34 (aapt2/javac/d8/apksigner) |
 | Scratch dir | `app/build-gradle/` | `app/build/` |
 | WebKit | Maven `androidx.webkit:webkit:1.12.1` (google()) | `app/deps/webkit-classes.jar` (same 1.12.1, decoded from base64) |
@@ -17,7 +17,7 @@ intact. Never uninstall first.
 
 Version lives in two places that must move together: `versionCode` /
 `versionName` in `app/build.gradle` **and** `app/AndroidManifest.xml`
-(the manual build reads the manifest). v45 = 45 / 45.0.
+(the manual build reads the manifest). v58 = 58 / 58.0.
 
 ## Before the first Gradle build
 
@@ -69,8 +69,8 @@ otherwise set `ANDROID_HOME`.
 ```bash
 ./gradlew :app:assembleRelease   # APK in app/build-gradle/outputs/apk/release/
 ./gradlew :app:packageReleaseApk # + copy to ./znode-v<versionCode>.apk
-./gradlew :app:fixtureTest       # 160-case tools/fixtures suite on the JVM
-./gradlew :app:lintRelease       # lint (0 errors, 181 warnings at v45)
+./gradlew :app:fixtureTest       # 234-case tools/fixtures suite on the JVM
+./gradlew :app:lintRelease       # lint (0 errors at v49; not run for v58)
 ./gradlew :app:clean             # clears app/build-gradle only
 ```
 

@@ -179,10 +179,16 @@ public final class BackupData {
         if (!FORMAT.equals(root.optString("format"))) {
             return "not a znode backup file";
         }
-        if (root.optInt("formatVersion", 0) > FORMAT_VERSION) {
+        int fv = root.optInt("formatVersion", 0);
+        if (fv < 1) return "backup version is missing or invalid";
+        if (fv > FORMAT_VERSION) {
             return "backup is from a newer znode version";
         }
         if (root.optJSONArray("teams") == null) return "backup has no teams";
+        if (root.optJSONArray("teams").length()
+                > V55.MAX_IMPORT_TEAMS)
+            return "backup has too many teams (max "
+                + V55.MAX_IMPORT_TEAMS + ")";
         return "";
     }
 
@@ -190,7 +196,18 @@ public final class BackupData {
         public int teamsAdded = 0, tasksAdded = 0, messagesAdded = 0;
         public String error = "";
         public String summary() {
-            if (!error.isEmpty()) return error;
+            if (!error.isEmpty()) {
+                // v55 sweep: partial import must say so, never
+                // claim nothing happened after adding teams.
+                if (teamsAdded > 0 || messagesAdded > 0
+                        || tasksAdded > 0)
+                    return error + " Imported before the error: "
+                        + teamsAdded + " team(s), "
+                        + messagesAdded + " message(s), "
+                        + tasksAdded + " task(s). Existing teams "
+                        + "kept; sign-ins unchanged.";
+                return error;
+            }
             return "Imported " + teamsAdded + " team(s), "
                 + messagesAdded + " message(s), " + tasksAdded
                 + " task(s). Existing teams kept; sign-ins unchanged.";
@@ -214,7 +231,12 @@ public final class BackupData {
             for (int i = 0; i < incoming.length(); i++) {
                 JSONObject t = incoming.optJSONObject(i);
                 if (t == null) continue;
-                String name = t.optString("name", "Imported team");
+                // v55 sweep: cap + redact on IMPORT too (export
+                // stripping does not sanitise a hostile file).
+                String name = V55.capText(redactSecretValues(
+                    t.optString("name", "Imported team")),
+                    V55.MAX_IMPORT_NAME);
+                if (name.trim().isEmpty()) name = "Imported team";
                 java.util.List<Integer> members = new java.util.ArrayList<>();
                 JSONArray mem = t.optJSONArray("members");
                 if (mem != null) for (int j = 0; j < mem.length(); j++) {
@@ -232,20 +254,31 @@ public final class BackupData {
                 // those were stripped at export).
                 store.importPowerFields(newId, t);
                 JSONArray tl = t.optJSONArray("timeline");
-                if (tl != null) for (int j = 0; j < tl.length(); j++) {
+                if (tl != null) for (int j = 0; j < Math.min(
+                        tl.length(),
+                        V55.MAX_IMPORT_MESSAGES_PER_TEAM); j++) {
                     JSONObject m = tl.optJSONObject(j);
                     if (m == null) continue;
                     store.addTimeline(newId, m.optInt("from", -1),
-                        m.optString("text", ""));
+                        V55.capText(redactSecretValues(
+                            m.optString("text", "")),
+                            V55.MAX_IMPORT_TEXT));
                     r.messagesAdded++;
                 }
                 JSONArray tk = t.optJSONArray("tasks");
-                if (tk != null) for (int j = 0; j < tk.length(); j++) {
+                if (tk != null) for (int j = 0; j < Math.min(
+                        tk.length(),
+                        V55.MAX_IMPORT_TASKS_PER_TEAM); j++) {
                     JSONObject k = tk.optJSONObject(j);
                     if (k == null) continue;
                     JSONObject added = store.addTask(newId,
-                        k.optString("title", "Task"),
-                        k.optString("details", ""), k.optInt("owner", 0));
+                        V55.capText(redactSecretValues(
+                            k.optString("title", "Task")),
+                            V55.MAX_IMPORT_NAME),
+                        V55.capText(redactSecretValues(
+                            k.optString("details", "")),
+                            V55.MAX_IMPORT_TEXT),
+                        k.optInt("owner", 0));
                     if (added != null) {
                         r.tasksAdded++;
                         String st = TeamPower.normalizeTaskStatus(
@@ -264,9 +297,13 @@ public final class BackupData {
                 // Only plain, safe settings; owner name only if the
                 // current one is still the default.
                 SlotStore slots = new SlotStore(ctx);
+                String importedOwner = V55.capText(
+                    redactSecretValues(
+                        settings.optString("ownerName").trim()),
+                    V55.MAX_IMPORT_NAME);
                 if (SlotStore.DEFAULT_OWNER_NAME.equals(slots.ownerName())
-                        && !settings.optString("ownerName").isEmpty()) {
-                    slots.setOwnerName(settings.optString("ownerName"));
+                        && !importedOwner.isEmpty()) {
+                    slots.setOwnerName(importedOwner);
                 }
                 if (settings.has("showUsageRings")) {
                     UsageStore.setShowRings(ctx,
@@ -276,7 +313,8 @@ public final class BackupData {
             DataDb.get(ctx).syncAll(ctx);
             DataDb.get(ctx).logActivity("import", r.summary());
         } catch (Throwable t) {
-            r.error = "import failed safely, nothing overwritten: " + t;
+            r.error = "import stopped safely (nothing "
+                + "overwritten): " + t;
             Diagnostics.log("backup import failed: " + t);
         }
         return r;

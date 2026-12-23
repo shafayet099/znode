@@ -38,8 +38,8 @@ android {
         applicationId 'com.shafayat.javrimulti'
         minSdk 28
         targetSdk 34
-        versionCode 45
-        versionName '45.0'
+        versionCode 58
+        versionName '58.0'
     }
 
     signingConfigs {
@@ -137,7 +137,7 @@ dependencies {
     compileOnly 'androidx.annotation:annotation:1.8.1'
 }
 
-// 160-case JVM fixture suite (v45) (tools/fixtures). Depends on the release
+// JVM fixture suite (v46) (tools/fixtures). Depends on the release
 // resources so a fresh checkout has an R class for the fixtures to compile
 // against (run.sh prefers the newest of manual R.java / Gradle R.jar).
 tasks.register('fixtureTest', Exec) {

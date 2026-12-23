@@ -146,6 +146,19 @@ public final class EngineProfiles {
         } catch (Throwable e) { return false; }
     }
 
+    /** Cookies for an https download from this slot's profile
+     *  (never the shared/default profile). "" when unavailable. */
+    public static String cookieFor(Context ctx, int slot, String url) {
+        try {
+            if (!supported() || url == null) return "";
+            Profile prof = ProfileStore.getInstance()
+                .getProfile(profileName(ctx, slot));
+            if (prof == null) return "";
+            String c = prof.getCookieManager().getCookie(url);
+            return c == null ? "" : c;
+        } catch (Throwable t) { return ""; }
+    }
+
     public static String profileName(int slot) { return "slot" + slot; }
 
     /** v35 identity guard: slot -> profile mapping is swappable, so a
@@ -219,6 +232,15 @@ public final class EngineProfiles {
             .putBoolean("override" + a, false)
             .putBoolean("override" + b, false)
             .apply();
+        // v47 account generation: dependents of the old assignment
+        // (team links, usage, restore URL) must not describe the
+        // swapped account. Links cleared (auto-setup recreates),
+        // usage swapped with the accounts, generation bumped.
+        bumpGeneration(ctx, a); bumpGeneration(ctx, b);
+        try { TeamLinkStore.removeSlot(ctx, a); } catch (Throwable ignored) { }
+        try { TeamLinkStore.removeSlot(ctx, b); } catch (Throwable ignored) { }
+        try { UsageStore.swapSlots(ctx, a, b); } catch (Throwable ignored) { }
+        clearAgentUrl(ctx, a); clearAgentUrl(ctx, b);
         Diagnostics.log("engine profiles swapped slot" + a
             + " <-> slot" + b);
     }
@@ -242,6 +264,10 @@ public final class EngineProfiles {
             .putString("detected" + slot, "")
             .putBoolean("override" + slot, false)
             .apply();
+        bumpGeneration(ctx, slot);
+        try { TeamLinkStore.removeSlot(ctx, slot); } catch (Throwable ignored) { }
+        try { UsageStore.clearSlot(ctx, slot); } catch (Throwable ignored) { }
+        clearAgentUrl(ctx, slot);
         Diagnostics.log("engine profile reset slot" + slot
             + " profile=" + profile + " deleted=" + deleted);
         return deleted;
@@ -310,12 +336,41 @@ public final class EngineProfiles {
     /** Headless may run a round only if supported, enabled, and every
      *  member in the round is migrated. Mixed rounds stay legacy so a
      *  round never half-jumps screens. */
+    /** v47 single-agent headless (usage coordinator / agent screen). */
+    public static boolean canRunHeadlessSlot(Context ctx, int slot) {
+        return enabled(ctx) && supported() && migrated(ctx, slot);
+    }
+
     public static boolean canRunHeadless(Context ctx,
                                          java.util.List<Integer> queue) {
         if (!enabled(ctx) || !supported() || queue == null
                 || queue.isEmpty()) return false;
         for (int s : queue) if (!migrated(ctx, s)) return false;
         return true;
+    }
+
+
+    // ---- v47 account generation + per-agent restore URL ----
+    public static long generation(Context ctx, int slot) {
+        return prefs(ctx).getLong("gen" + slot, 0L);
+    }
+    public static void bumpGeneration(Context ctx, int slot) {
+        prefs(ctx).edit().putLong("gen" + slot,
+            generation(ctx, slot) + 1).apply();
+    }
+    /** Last manual URL in the profile agent screen (separate from
+     *  the legacy slot restore file: different login, different
+     *  session). Only restorable Muse URLs are kept. */
+    public static String agentUrl(Context ctx, int slot) {
+        String u = prefs(ctx).getString("agentUrl" + slot, "");
+        return SlotStore.isRestorableUrl(u) ? u : "";
+    }
+    public static void setAgentUrl(Context ctx, int slot, String url) {
+        if (!SlotStore.isRestorableUrl(url)) return;
+        prefs(ctx).edit().putString("agentUrl" + slot, url).apply();
+    }
+    public static void clearAgentUrl(Context ctx, int slot) {
+        prefs(ctx).edit().remove("agentUrl" + slot).apply();
     }
 
     public static String statusLine(Context ctx) {

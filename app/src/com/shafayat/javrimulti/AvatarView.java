@@ -51,9 +51,29 @@ public class AvatarView extends FrameLayout {
     private android.view.Surface playerSurface = null;
     private AnimatedImageDrawable animDrawable;
     private File animFile;
-    private TextView usagePill;
     private boolean surfaceReady = false;
     private boolean wantPlay = false;
+    // v47: repeated rows are static; only rail/primary avatars
+    // animate. Global MediaPlayer cap + render counters for the
+    // self-test (players <= 4, attached views counted).
+    private boolean animatedEnabled = false;
+    private boolean playerSlotHeld = false;
+    private static final java.util.concurrent.atomic.AtomicInteger
+        ATTACHED = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+        PLAYERS = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+        PEAK_PLAYERS = new java.util.concurrent.atomic.AtomicInteger();
+    public static int attachedCount() { return ATTACHED.get(); }
+    public static int playerCount() { return PLAYERS.get(); }
+    public static int peakPlayers() { return PEAK_PLAYERS.get(); }
+    public void setAnimatedEnabled(boolean on) {
+        animatedEnabled = on;
+        drawing.setAnimatedEnabled(on);
+        if (!on) stopPlayback();
+        else updatePlayback();
+    }
+    public boolean animatedEnabled() { return animatedEnabled; }
 
     public AvatarView(Context ctx) {
         super(ctx);
@@ -69,12 +89,17 @@ public class AvatarView extends FrameLayout {
         setContentDescription(name);
         // Animated file is discovered by convention so every call site
         // (rail, rows, chips, top bar, editor) gets movement for free.
+        if (!animatedEnabled) {
+            // Static row: poster pic/initial only, no file checks,
+            // no decode, no player, no animators.
+            setAnimatedFile(null);
+            drawing.setFrames(null);
+            return;
+        }
         try {
             SlotStore store = new SlotStore(getContext());
             File anim = store.animatedAvatarFile(slot);
             setAnimatedFile(anim);
-            // v11 frame-strip fallback: real captured movement cycled
-            // frame by frame when no playable video/gif was captured.
             drawing.setFrames(anim == null
                 ? loadFrameStrip(store.animatedFramesFile(slot)) : null);
         } catch (Throwable ignored) {
@@ -83,40 +108,57 @@ public class AvatarView extends FrameLayout {
         }
     }
 
-    /** v18 rail usage ring: blue arc = used %, gray = remaining,
-     *  small % pill at the bottom of the pic. percent -1 = unknown
-     *  ("--%", gray ring only). show=false restores the plain v17
-     *  rotating-gradient ring with no pill. Rail only; chat rows and
-     *  other call sites never call this and stay exactly as v17. */
+    /** v18 rail usage ring (Dark/Nord): blue arc = used %,
+     *  gray = remaining. Sakuga has no ring. v58: the % badge
+     *  is NO LONGER a child of this 48dp view (its width was
+     *  capped at 48dp, so Sakuga "49%" wrapped to two lines
+     *  over the face and the Dark pill clipped at the cell
+     *  edge). Callers place usageBadge() BELOW the avatar as a
+     *  sibling in a taller cell; see V58 for the layout math. */
     public void setUsage(int percent, boolean show) {
-        drawing.setUsage(percent, show);
-        if (!show) {
-            if (usagePill != null) usagePill.setVisibility(GONE);
-            return;
-        }
-        if (usagePill == null) {
-            usagePill = new TextView(getContext());
-            usagePill.setTextSize(9);
-            usagePill.setTypeface(Typeface.DEFAULT_BOLD);
-            usagePill.setTextColor(Color.WHITE);
-            usagePill.setGravity(Gravity.CENTER);
-            float d = getResources().getDisplayMetrics().density;
-            usagePill.setPadding((int) (5 * d), (int) (1 * d),
-                (int) (5 * d), (int) (1 * d));
+        drawing.setUsage(percent, show && !SakugaUi.on());
+    }
+
+    /** v58 usage badge: single line, content-sized with a min
+     *  width, placed below the avatar by the caller. Unknown
+     *  shows "--%" honestly; stale (>60m) is muted/white so a
+     *  fresh number never looks the same as an old one. */
+    public static TextView usageBadge(Context ctx, int percent,
+                                      boolean stale) {
+        float d = ctx.getResources().getDisplayMetrics().density;
+        float fs = ctx.getResources().getConfiguration().fontScale;
+        TextView badge;
+        if (SakugaUi.on()) {
+            badge = SakugaUi.badge(ctx, V58.badgeLabel(percent),
+                !stale);
+            if (stale && badge instanceof SakugaUi.SkewChip)
+                ((SakugaUi.SkewChip) badge).setFill(Theme.SAKUGA_CARD);
+        } else {
+            badge = new TextView(ctx);
+            badge.setText(V58.badgeLabel(percent));
+            badge.setTypeface(Typeface.DEFAULT_BOLD);
+            badge.setTextColor(stale ? Theme.MUTED : Theme.TEXT);
             GradientDrawable bg = new GradientDrawable();
             bg.setCornerRadius(8 * d);
             bg.setColor(Theme.SURFACE);
-            bg.setStroke(Math.max(1, (int) d), Theme.ACCENT);
-            usagePill.setBackground(bg);
-            LayoutParams lp = new LayoutParams(
-                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-            addView(usagePill, lp);
+            bg.setStroke(Math.max(1, (int) d),
+                stale ? Theme.TRACK : Theme.ACCENT);
+            badge.setBackground(bg);
         }
-        usagePill.setText(percent >= 0 && percent <= 100
-            ? percent + "%" : "--%");
-        usagePill.setVisibility(VISIBLE);
-        usagePill.bringToFront();
+        badge.setTextSize(V58.BADGE_TEXT_SP);
+        badge.setGravity(Gravity.CENTER);
+        badge.setSingleLine(true);
+        badge.setMaxLines(1);
+        badge.setEllipsize(null);
+        badge.setPadding((int) (V58.BADGE_PAD_X_DP * d), (int) d,
+            (int) (V58.BADGE_PAD_X_DP * d), (int) d);
+        badge.setMinWidth((int) (V58.BADGE_MIN_W_DP * d));
+        badge.setMinHeight((int) (V58.badgeHeightDp(fs) * d));
+        badge.setContentDescription(percent >= 0 && percent <= 100
+            ? "Weekly usage " + percent + " percent used"
+                + (stale ? ", may be out of date" : "")
+            : "Weekly usage not checked yet");
+        return badge;
     }
 
     public void setAnimatedFile(File f) {
@@ -178,9 +220,6 @@ public class AvatarView extends FrameLayout {
             Diagnostics.log("animated avatar setup failed: " + e);
             animFile = null;
         }
-        if (usagePill != null && usagePill.getVisibility() == VISIBLE) {
-            usagePill.bringToFront();
-        }
         updatePlayback();
     }
 
@@ -227,6 +266,13 @@ public class AvatarView extends FrameLayout {
             @Override public void getOutline(View view, Outline outline) {
                 int w = view.getWidth(), h = view.getHeight();
                 int d = Math.min(w, h);
+                if (SakugaUi.on()) {
+                    float r = 10f * view.getResources()
+                        .getDisplayMetrics().density;
+                    outline.setRoundRect((w - d) / 2, (h - d) / 2,
+                        (w + d) / 2, (h + d) / 2, r);
+                    return;
+                }
                 outline.setOval((w - d) / 2, (h - d) / 2, (w + d) / 2, (h + d) / 2);
             }
         });
@@ -259,7 +305,7 @@ public class AvatarView extends FrameLayout {
     }
 
     private void updatePlayback() {
-        if (animFile == null) return;
+        if (!animatedEnabled || animFile == null) return;
         if (animDrawable != null) {
             try {
                 if (wantPlay && isShown()) animDrawable.start();
@@ -276,6 +322,12 @@ public class AvatarView extends FrameLayout {
         if (!surfaceReady) return;
         try {
             if (player == null) {
+                if (!playerSlotHeld) {
+                    int now = PLAYERS.incrementAndGet();
+                    if (now > 4) { PLAYERS.decrementAndGet(); return; }
+                    playerSlotHeld = true;
+                    PEAK_PLAYERS.accumulateAndGet(now, Math::max);
+                }
                 final MediaPlayer mp = new MediaPlayer();
                 player = mp;
                 playerPrepared = false;
@@ -315,6 +367,10 @@ public class AvatarView extends FrameLayout {
     }
 
     private void stopPlayer() {
+        if (playerSlotHeld) {
+            playerSlotHeld = false;
+            PLAYERS.decrementAndGet();
+        }
         MediaPlayer mp = player;
         player = null;
         playerPrepared = false;
@@ -358,12 +414,19 @@ public class AvatarView extends FrameLayout {
         private ValueAnimator ringAnim;
         private ValueAnimator dotAnim;
         private boolean animating = false;
+        private boolean animatedEnabled = false;
+        void setAnimatedEnabled(boolean on) {
+            animatedEnabled = on;
+            if (!on) stopAnimations();
+            else startAnimations();
+            invalidate();
+        }
 
         DrawingView(Context ctx) {
             super(ctx);
             ringPaint.setStyle(Paint.Style.STROKE);
             dotStroke.setStyle(Paint.Style.STROKE);
-            dotStroke.setColor(Color.WHITE);
+            dotStroke.setColor(Theme.SURFACE);
             textPaint.setFakeBoldText(true);
             textPaint.setTextAlign(Paint.Align.CENTER);
         }
@@ -402,6 +465,7 @@ public class AvatarView extends FrameLayout {
         }
 
         private void drawAvatar(Canvas canvas) {
+            if (SakugaUi.on()) { drawAvatarSakuga(canvas); return; }
             float w = getWidth(), h = getHeight();
             float cx = w / 2f, cy = h / 2f;
             float r = Math.min(w, h) / 2f;
@@ -419,16 +483,16 @@ public class AvatarView extends FrameLayout {
                 ringPaint.setShader(null);
                 ringPaint.setStrokeWidth(uw);
                 ringPaint.setStrokeCap(Paint.Cap.ROUND);
-                ringPaint.setColor(Color.rgb(58, 58, 74));
+                ringPaint.setColor(Theme.TRACK);
                 canvas.drawCircle(cx, cy, ur, ringPaint);
                 if (usagePercent > 0) {
-                    ringPaint.setColor(Theme.ACCENT);
+                    ringPaint.setColor(Theme.ACCENT_LIGHT);
                     canvas.drawArc(new RectF(cx - ur, cy - ur, cx + ur, cy + ur),
                         -90f, usagePercent * 3.6f, false, ringPaint);
                 }
                 ringPaint.setStrokeCap(Paint.Cap.BUTT);
             } else {
-                int[] ringColors = {accent, lighten(accent), Color.WHITE, accent};
+                int[] ringColors = {accent, lighten(accent), Theme.TEXT, accent};
                 SweepGradient sweep = new SweepGradient(cx, cy, ringColors, null);
                 Matrix m = new Matrix();
                 m.setRotate(ringAngle, cx, cy);
@@ -443,8 +507,9 @@ public class AvatarView extends FrameLayout {
                 // Shared clock: every avatar cycles in sync at ~10fps;
                 // the ring animator already invalidates while visible.
                 int fw = frameStrip.getWidth();
-                int idx = (int) ((android.os.SystemClock.uptimeMillis() / 100L)
-                    % frameCount);
+                int idx = animatedEnabled
+                    ? (int) ((android.os.SystemClock.uptimeMillis() / 100L)
+                        % frameCount) : 0;
                 Rect src = new Rect(0, idx * fw, fw, (idx + 1) * fw);
                 float d = picR * 2f * 1.22f;
                 RectF dst = new RectF(cx - d / 2f, cy - d / 2f,
@@ -478,7 +543,7 @@ public class AvatarView extends FrameLayout {
                 bgPaint.setShader(null);
                 double lum = 0.299 * Color.red(accent) + 0.587 * Color.green(accent)
                     + 0.114 * Color.blue(accent);
-                textPaint.setColor(lum > 170 ? Color.rgb(11, 11, 16) : Color.WHITE);
+                textPaint.setColor(lum > 150 ? Color.rgb(11, 11, 16) : Color.WHITE);
                 textPaint.setTextSize(picR * 0.95f);
                 Paint.FontMetrics fm = textPaint.getFontMetrics();
                 canvas.drawText(initial, cx,
@@ -492,6 +557,87 @@ public class AvatarView extends FrameLayout {
                 dotPaint.setColor(Theme.ACCENT);
                 canvas.drawCircle(dx, dy, dotR, dotPaint);
                 dotStroke.setStrokeWidth(Math.max(2f, r * 0.05f));
+                canvas.drawCircle(dx, dy, dotR, dotStroke);
+            }
+        }
+
+        /** v54 Sakuga avatar: square-ish radius 10, 2.5dp ink
+         *  border, halftone backdrop, ocean online dot with ink
+         *  ring. No usage ring (badge lives under the avatar). */
+        private void drawAvatarSakuga(Canvas canvas) {
+            float w = getWidth(), h = getHeight();
+            float d = getResources().getDisplayMetrics().density;
+            float inset = 2.5f * d;
+            RectF box = new RectF(inset, inset, w - inset, h - inset);
+            float r = 10f * d;
+            // Halftone backdrop behind pic/initial.
+            bgPaint.setShader(null);
+            bgPaint.setColor(Theme.SAKUGA_RAIL);
+            canvas.drawRoundRect(box, r, r, bgPaint);
+            canvas.save();
+            android.graphics.Path clip = new android.graphics.Path();
+            clip.addRoundRect(box, r, r,
+                android.graphics.Path.Direction.CW);
+            canvas.clipPath(clip);
+            dotPaint.setColor(Theme.SAKUGA_OCEAN);
+            dotPaint.setAlpha(77);
+            float step = 9f * d;
+            for (float y = box.top + step / 2; y < box.bottom;
+                    y += step)
+                for (float x = box.left + step / 2; x < box.right;
+                        x += step)
+                    canvas.drawCircle(x, y, 1.6f * d, dotPaint);
+            dotPaint.setAlpha(255);
+            if (frameStrip != null && !frameStrip.isRecycled()
+                    && frameCount >= 2) {
+                int fw = frameStrip.getWidth();
+                int idx = animatedEnabled
+                    ? (int) ((android.os.SystemClock.uptimeMillis()
+                        / 100L) % frameCount) : 0;
+                Rect src = new Rect(0, idx * fw, fw, (idx + 1) * fw);
+                canvas.drawBitmap(frameStrip, src, box, picPaint);
+            } else if (bitmap != null && !bitmap.isRecycled()) {
+                BitmapShader shader = new BitmapShader(bitmap,
+                    Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+                float scale = Math.max(box.width() / bitmap.getWidth(),
+                    box.height() / bitmap.getHeight());
+                Matrix sm = new Matrix();
+                sm.setScale(scale, scale);
+                sm.postTranslate(
+                    box.centerX() - bitmap.getWidth() * scale / 2f,
+                    box.centerY() - bitmap.getHeight() * scale / 2f);
+                shader.setLocalMatrix(sm);
+                picPaint.setShader(shader);
+                canvas.drawRect(box, picPaint);
+                picPaint.setShader(null);
+            } else {
+                bgPaint.setColor(accent);
+                canvas.drawRect(box, bgPaint);
+                double lum = 0.299 * Color.red(accent)
+                    + 0.587 * Color.green(accent)
+                    + 0.114 * Color.blue(accent);
+                textPaint.setColor(lum > 150
+                    ? Theme.SAKUGA_INK : Color.WHITE);
+                textPaint.setTextSize(box.height() * 0.48f);
+                Paint.FontMetrics fm = textPaint.getFontMetrics();
+                canvas.drawText(initial, box.centerX(),
+                    box.centerY() - (fm.ascent + fm.descent) / 2f,
+                    textPaint);
+            }
+            canvas.restore();
+            ringPaint.setShader(null);
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeWidth(2.5f * d);
+            ringPaint.setColor(Theme.SAKUGA_INK);
+            canvas.drawRoundRect(box, r, r, ringPaint);
+            if (active) {
+                float dotR = Math.max(5f * d, w * 0.11f);
+                float dx = box.right - dotR * 0.4f;
+                float dy = box.bottom - dotR * 0.4f;
+                dotPaint.setColor(Theme.SAKUGA_OCEAN);
+                canvas.drawCircle(dx, dy, dotR, dotPaint);
+                dotStroke.setColor(Theme.SAKUGA_INK);
+                dotStroke.setStrokeWidth(2f * d);
                 canvas.drawCircle(dx, dy, dotR, dotStroke);
             }
         }
@@ -526,7 +672,9 @@ public class AvatarView extends FrameLayout {
         }
 
         private void startAnimations() {
-            if (animating || getVisibility() != VISIBLE) return;
+            if (!animatedEnabled || animating
+                    || getVisibility() != VISIBLE) return;
+            if (Theme.reducedMotion(getContext())) return;
             animating = true;
             // v9: NO bobbing translation — avatars stay still in rows/rail.
             // Only the subtle rotating ring + pulsing status dot remain.

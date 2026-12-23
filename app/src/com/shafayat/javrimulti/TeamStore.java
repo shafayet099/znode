@@ -145,11 +145,29 @@ public class TeamStore {
         // truth; mirror failure never blocks a save).
         if ("com.shafayat.javrimulti".equals(
                 android.app.Application.getProcessName())) {
-            new Thread(() -> {
+            scheduleMirrorSync();
+        }
+    }
+
+    // v47 save batching for the mirror: one background executor,
+    // coalesced — a burst of saves queues at most one extra sync.
+    private static final java.util.concurrent.ExecutorService MIRROR =
+        java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            Thread th = new Thread(r, "znode-mirror");
+            th.setDaemon(true);
+            return th;
+        });
+    private static final java.util.concurrent.atomic.AtomicBoolean
+        MIRROR_QUEUED = new java.util.concurrent.atomic.AtomicBoolean();
+    private void scheduleMirrorSync() {
+        if (!MIRROR_QUEUED.compareAndSet(false, true)) return;
+        try {
+            MIRROR.execute(() -> {
+                MIRROR_QUEUED.set(false);
                 try { DataDb.get(ctx).syncAll(ctx); }
                 catch (Throwable ignored) { }
-            }).start();
-        }
+            });
+        } catch (Throwable ignored) { MIRROR_QUEUED.set(false); }
     }
 
     // ---------- Teams ----------
@@ -277,6 +295,18 @@ public class TeamStore {
     public String teamName(String id) {
         JSONObject t = teamById(id);
         return t == null ? "Team Room" : t.optString("name", "Team Room");
+    }
+
+    /** True only for a team that really exists (deep-link guard). */
+    public boolean teamExists(String teamId) {
+        if (teamId == null || teamId.isEmpty()) return false;
+        org.json.JSONArray arr = teams();
+        for (int i = 0; i < arr.length(); i++) {
+            org.json.JSONObject t = arr.optJSONObject(i);
+            if (t != null && teamId.equals(t.optString("id", "")))
+                return true;
+        }
+        return false;
     }
 
     public long teamLastTs(String id) {

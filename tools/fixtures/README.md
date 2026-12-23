@@ -1,4 +1,4 @@
-# znode DOM/extraction + decision fixtures (v45, 160 cases)
+# znode DOM/extraction + decision fixtures (v58, 234 cases)
 
 Run: `./gradlew :app:fixtureTest` (preferred; builds the R class first) or `tools/fixtures/run.sh` with `ANDROID_SDK`/`ANDROID_HOME` set to an SDK with platform android-34 and JDK 17 on PATH/`JAVA_HOME` — compiles ReplyExtractor/ReplyCleaner
 plus Downloads/UpdateCheck pure helpers against android.jar (stub
@@ -68,3 +68,16 @@ live vs legacy, update v44->v45 verified / not-newer /
 signer-then-SHA refusal order, rollback honesty, offline
 message, logged-out classification, migration/re-login
 labels. See `RELEASE-v45.md`.
+
+## v46-v58 additions
+
+74 checks were added after v45 (234 total at v58): theme
+normalise/resolve and Dark/Nord/Sakuga contrast, PIN lockout,
+search escaping, nav stack and return targets, generation and
+watchdog decisions, warm-switch/keep-warm and renderer-gone
+budgets, download policy and tap capture, usage stage/terminal
+feedback, silent-usage stage and identity blocking, Muse web
+interaction events, and the v58 rail badge/avatar layout math
+(single-line badge fit at font scales, contrast, touch targets).
+The in-app self-test grew from 16 steps (v45) to 39 steps (v58).
+See `RELEASE-v58.md`.

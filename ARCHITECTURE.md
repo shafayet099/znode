@@ -1,9 +1,15 @@
 # znode — Architecture
 
 How znode works, what has been built, and what is still pending.
-Current version: **45.0** (pure Java, minSdk 28, targetSdk 34, no server).
-In-app self-test **16/16 passed on a real phone at v44, 2026-12-23**
-(v45 keeps the same 16 steps; 160/160 JVM fixtures, lint 0 errors).
+Current version: **58.0** (pure Java, minSdk 28, targetSdk 34, no server).
+In-app self-test **16/16 passed on a real phone at v44, 2026-12-23**;
+the self-test has since grown to 39 steps (234/234 JVM fixtures at
+v58). v46-v58 added English-only Dark/Nord/Sakuga themes, one
+profile-first agent surface with warm switching, download tap
+capture, silent usage capture, and the Muse web interaction
+engine — summarised in [RELEASE-v58.md](RELEASE-v58.md); the
+sections below describe the architecture through v45 in detail.
+**v58 and silent usage capture are not phone-proven yet.**
 
 ## 1. Big picture
 

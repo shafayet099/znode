@@ -2,6 +2,102 @@
 
 Full build-by-build log was kept during development; this is the short version.
 
+- **v58** — UI publish polish: rail usage badge no longer wraps
+  over or crops the profile picture. The badge is now a
+  single-line sibling below the avatar in a wider (72dp) rail,
+  sized by pure layout math (`V58.java`) that fits `0%`/`9%`/
+  `49%`/`100%`/`--%` at font scales up to 130% in Dark, Nord,
+  and Sakuga; usage % + age lead the home-row subtitle and the
+  profile sheet, the big ring % auto-fits, and a cross-surface
+  pass fixed clipped headers, tabs, rows, download bubble,
+  team text floor (12sp), and 48dp touch targets. Silent usage
+  engine untouched. Self-test 39 steps, **234/234 JVM
+  fixtures**. APK SHA-256:
+  `af6150ee29d8e9b0f135b990b52a53cf422e5b414690ef387c5b1f36162b5d36`.
+  **Not phone-proven yet.** Detail: [RELEASE-v58.md](RELEASE-v58.md).
+- **v57** — Muse Web Interaction Engine: per-slot state machine
+  + event bus over visible/warm/headless/silent pages
+  (MutationObserver + poll fallback). Snapshots are
+  content-free booleans/counts/hashes only — message text never
+  reaches native code, logs, or notifications. Generic
+  question / approval / reply-finished / login notifications
+  with quiet hours and foreground suppression; tapping opens
+  the exact thread; never auto-approves or answers. Silent
+  usage gained a per-stage tap ladder with drawer/scroll proof.
+  Self-test 38 steps, fixtures 233/233. Not phone-proven yet.
+- **v56** — silent usage root fixes: the hidden page moved on
+  top at alpha 0.01 with touch pass-through (a fully occluded
+  page could pause drawer/sheet animation), JS only locates
+  allowlisted controls and native trusted touches tap them,
+  the slot's last thread URL loads instead of home, and
+  off-screen coordinates are rejected. Self-test 37 steps,
+  fixtures 231/231.
+- **v55** — silent usage capture + full problem sweep: a hidden
+  profile WebView reads the Weekly limit without opening the
+  agent, hijacking the drawer, or touching the visible page;
+  manual capture remains as fallback after repeated silent
+  failures. Sweep fixes: wrong-account usage blocked, team
+  wrong-account reject no longer eats the draft, app-lock stale
+  flag, backup-import caps/redaction, dead-activity callbacks,
+  notification-permission honesty, 12sp text floor. Self-test
+  35 steps, fixtures 227/227.
+- **v54** — Sakuga Ocean Soda theme (halftone, ink borders, hard
+  shadows, coral/ocean, reduced-effects toggle, contrast-checked
+  palettes) + usage visible-learn: navigating to Weekly limit
+  yourself captures the % automatically, with a guided
+  "Open agent & capture" fallback flow. Self-test 33 steps,
+  fixtures 221/221.
+- **v53** — usage terminal feedback: manual refresh always ends
+  in a success toast or a failure dialog (Retry / Open agent /
+  Later) within ~75s, never silence; sheet-scoped usage parse
+  with hashed inventory logging. Architecture seams extracted
+  (navigation stack, WebView factory, downloads facade, identity
+  capture, team job coordinator, bridge/hook builders).
+  Self-test 31 steps, fixtures 216/216.
+- **v52** — download tap capture root fix: the JS bridge is
+  registered once per WebView before first load (warm-adopted
+  pages previously had no native bridge, so file taps vanished
+  silently); honest bridge results, capture-phase tap
+  classification for file cards/buttons, immediate toast +
+  bubble, and a 9s watchdog dialog instead of nothing.
+  Self-test 30 steps, fixtures 210/210.
+- **v51** — download reliability: pure `DownloadPolicy` routing
+  (profile-cookie https/blob/data), 60s touch window, dedupe
+  shows the existing download, popup download listener,
+  corrupt download metadata quarantined and rebuilt, cancel is
+  immediate, no silent failure paths. Self-test 29 steps,
+  fixtures 203/203.
+- **v50** — keep-warm: preload starts immediately and
+  sequentially (the old idle timer starved), leaving the agent
+  screen no longer drops warm pages (only critical memory
+  pressure does), poster snapshots while a page warms,
+  renderer-gone recovery, and stale (>60m) usage refresh for
+  all migrated agents on foreground. Self-test 28 steps,
+  fixtures 198/198.
+- **v49** — warm switch + usage drawer/sheet fix: switching
+  agents swaps warm profile WebViews in place (no loading
+  screen, preload of the other agent, parked cache on finish);
+  usage refresh scrolls inside the settings sheet instead of
+  the chat behind it and never hijacks the visible drawer.
+  Self-test 27 steps, fixtures 192/192.
+- **v48** — blank agent page fixed (empty saved URL fell back
+  to Muse home, loading overlay with blank watchdog and an
+  honest error panel that says logins are safe) + usage stage
+  failure codes and backoff. Self-test 25 steps, fixtures
+  186/186.
+- **v47** — root-fix milestone: one profile-first agent surface
+  for migrated agents (one Recents card, fail-closed profile
+  gate, legacy slots excluded from Recents), navigation stack,
+  headless usage coordinator with age labels, generation
+  tokens/watchdogs, dirty-signature rebuilds. Self-test 23
+  steps, fixtures 184/184.
+- **v46** — full audit + English only + Nord theme: language
+  setting and Bangla UI strings removed, Light theme replaced
+  by Nord (Dark/Nord/System), every text/background pair
+  contrast-checked >=4.5:1 and fixture-tested, plus audit
+  fixes (backup UTF-8, search escaping, PIN lockout brake,
+  48dp touch targets, dialog readability on light themes).
+  Self-test 16 steps, fixtures 167/167.
 - **v45** — Phase 7 release hardening: no new feature surface. The v44
   decisions for tester/outside-user scenarios (fresh install vs update,
   logged-out, offline, low RAM, delete-team-mid-round, process death —

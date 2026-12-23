@@ -38,7 +38,7 @@ public class ProfileLoginActivity extends Activity {
     }
 
     @Override protected void onPause() {
-        Phase6.noteBackground();
+        Phase6.noteBackground(this);
         super.onPause();
     }
 
@@ -49,6 +49,8 @@ public class ProfileLoginActivity extends Activity {
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        Phase6.applyTheme(this);
+        Theme.applyWindow(this);
         slot = getIntent().getIntExtra("slot", 1);
         if (slot < 1 || slot > SlotStore.SLOT_COUNT) slot = 1;
         agentName = getIntent().getStringExtra("name");
@@ -277,6 +279,8 @@ public class ProfileLoginActivity extends Activity {
                 EngineProfiles.setDetectedName(this, slot, detected);
                 EngineProfiles.setMigrated(this, slot, true);
                 EngineProfiles.swapProfiles(this, slot, opp);
+                WarmAgentCache.evict(slot);
+                WarmAgentCache.evict(opp);
                 TopToast.show(this, "Profiles swapped — " + agentName
                     + " and " + detected
                     + " are in their own sections now ✓", false);

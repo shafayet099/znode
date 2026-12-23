@@ -165,8 +165,31 @@ public final class SelfTest {
         "Broadcast selection (dry)",
         "Roles / tasks / files (dry)",
         "App lock / quiet hours (dry)",
-        "Shortcuts / theme / language (dry)",
+        "Shortcuts / theme / contrast (dry)",
         "Login health / storage (dry)",
+        "Navigation timing team/home (v47)",
+        "Render counts avatars/players (v47)",
+        "Usage age / source (v47)",
+        "Return-target resolution (v47)",
+        "Scheduled due (v47 dry)",
+        "Notification suppression (v47 dry)",
+        "Search budget (v47)",
+        "Agent page load target (v48 dry)",
+        "Usage stage / backoff (v48 dry)",
+        "Warm switch cache (v49 dry)",
+        "Usage drawer/sheet stages (v49 dry)",
+        "Keep-warm + usage stale (v50 dry)",
+        "Download reliability (v51 blob/https-fail/retry)",
+        "Download tap capture (v52 synthetic taps)",
+        "Usage terminal feedback + arch (v53 dry)",
+        "Sakuga theme contrast (v54 dry)",
+        "Usage visible-learn + guided (v54 dry)",
+        "Silent usage capture (v55 dry stage/viewport)",
+        "Problem sweep (v55 dry counters/scenarios)",
+        "Silent usage v56 native-touch (dry roots)",
+        "Quality loop journeys + themes (v56 dry)",
+        "Muse web interaction events (v57 dry)",
+        "UI layout badge/rail/contrast (v58 dry)",
     };
 
     public static void confirmAndRun(Activity act, SlotStore store,
@@ -303,7 +326,11 @@ public final class SelfTest {
                 .setNegativeButton("Stop", null)
                 .create();
             dialog.setCanceledOnTouchOutside(false);
+            dialog.setCancelable(false); // Back must not kill a run
             dialog.setOnShowListener(d -> {
+                // v46 audit: overriding the listener skipped Ui
+                // styling, leaving dark XML dialog + Nord text.
+                Ui.styleDialog(dialog);
                 stopButton = dialog.getButton(
                     AlertDialog.BUTTON_NEGATIVE);
                 if (stopButton != null) {
@@ -356,7 +383,7 @@ public final class SelfTest {
             int markColor;
             switch (s.state) {
                 case "pass": mark = "✓ PASS"; markColor = Theme.ACCENT_LIGHT; break;
-                case "fail": mark = "✕ FAIL"; markColor = Color.rgb(255, 150, 150); break;
+                case "fail": mark = "✕ FAIL"; markColor = Theme.DANGER; break;
                 case "running": mark = "… RUNNING"; markColor = Theme.TEXT; break;
                 default: mark = "· WAITING"; markColor = Theme.MUTED; break;
             }
@@ -460,6 +487,29 @@ public final class SelfTest {
                 case 13: stepLockDry(index); break;
                 case 14: stepShortcutsThemeDry(index); break;
                 case 15: stepHealthDry(index); break;
+                case 16: stepNavTiming(index); break;
+                case 17: stepRenderCounts(index); break;
+                case 18: stepUsageAge(index); break;
+                case 19: stepReturnTarget(index); break;
+                case 20: stepScheduledDue(index); break;
+                case 21: stepNotifySuppress(index); break;
+                case 22: stepSearchBudget(index); break;
+                case 23: stepAgentLoadDry(index); break;
+                case 24: stepUsageStageDry(index); break;
+                case 25: stepWarmCacheDry(index); break;
+                case 26: stepUsageDrawerDry(index); break;
+                case 27: stepKeepWarmStaleDry(index); break;
+                case 28: stepDownloadReliability(index); break;
+                case 29: stepTapCaptureDry(index); break;
+                case 30: stepUsageTerminalDry(index); break;
+                case 31: stepSakugaDry(index); break;
+                case 32: stepVisibleUsageDry(index); break;
+                case 33: stepSilentUsageDry(index); break;
+                case 34: stepSweepDry(index); break;
+                case 35: stepSilentV56Dry(index); break;
+                case 36: stepQualityV56Dry(index); break;
+                case 37: stepMuseWebDry(index); break;
+                case 38: stepUiLayoutDry(index); break;
                 default: complete(index, false, "unknown step"); break;
             }
         }
@@ -512,6 +562,7 @@ public final class SelfTest {
 
         private void finishRun() {
             finished = true;
+            if (dialog != null) dialog.setCancelable(true);
             int pass = 0;
             for (Step s : steps) if ("pass".equals(s.state)) pass++;
             Diagnostics.log("self-test done "
@@ -1006,23 +1057,20 @@ public final class SelfTest {
                 + ". Dry check — nothing locked.");
         }
 
-        // ----- step 14: shortcuts + theme/language/font, dry -----
+        // ----- step 14: shortcuts + theme/contrast/font, dry -----
         private void stepShortcutsThemeDry(int index) {
             int shortcuts = Phase6.refreshShortcuts(act, store, teamStore);
-            boolean strings = "App lock".equals(Phase6.t("en", "app_lock"))
-                && Phase6.t("bn", "app_lock").length() > 0
-                && !"app_lock".equals(Phase6.t("bn", "app_lock"));
+            boolean contrast = Theme.allPalettesOk();
             boolean theme = Phase6.themeMode(act) != null
                 && Phase6.fontScale(act) > 0.5f
                 && Phase6.fontScale(act) < 2f;
-            complete(index, strings && theme,
+            complete(index, contrast && theme,
                 shortcuts + " dynamic shortcut(s) set · theme "
-                + Phase6.themeMode(act)
-                + (Phase6.isLight(act) ? " (light now)" : " (dark now)")
-                + " · language " + Phase6.language(act)
-                + " · font " + Math.round(Phase6.fontScale(act) * 100)
-                + "%\nCore Bangla labels "
-                + (strings ? "✓" : "✕") + ". Dry check.");
+                + Theme.modeLabel(Phase6.themeMode(act))
+                + " (now " + Theme.modeLabel(Phase6.resolvedTheme(act))
+                + ") · font " + Math.round(Phase6.fontScale(act) * 100)
+                + "%\nDark + Nord + Sakuga contrast pairs "
+                + (contrast ? "✓" : "✕") + ". Dry check.");
         }
 
         // ----- step 15: login health + storage, dry -----
@@ -1045,6 +1093,751 @@ public final class SelfTest {
                 + "\nShared profile storage "
                 + Phase6.formatBytes(Phase6.sharedProfileBytes(act))
                 + ". Dry check — no cache cleared.");
+        }
+
+        // ----- v47 steps 17-23 -----
+        private void stepNavTiming(int index) {
+            long ms = act instanceof MainActivity
+                ? ((MainActivity) act).lastNavMs() : -1;
+            String stack = act instanceof MainActivity
+                ? ((MainActivity) act).navStackEncoded()
+                    .replace("\n", " > ") : "?";
+            complete(index, ms >= 0 && ms < 1000,
+                "last page switch " + ms + "ms; stack " + stack);
+        }
+        private void stepRenderCounts(int index) {
+            int views = AvatarView.attachedCount();
+            int players = AvatarView.playerCount();
+            int peak = AvatarView.peakPlayers();
+            complete(index, players <= 4 && peak <= 4,
+                "avatarViews attached=" + views
+                + " mediaPlayers=" + players + " peak=" + peak
+                + " (cap 4; repeated rows static)");
+        }
+        private void stepUsageAge(int index) {
+            StringBuilder d = new StringBuilder();
+            boolean ok = true;
+            for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+                if (!store.isNamedAgent(s)) continue;
+                UsageStore.Entry e = UsageStore.get(act, s);
+                String label = V47.usageAgeLabel(e.percent, e.updated,
+                    System.currentTimeMillis(),
+                    UsageCoordinator.isUpdating(s),
+                    UsageCoordinator.lastFailed(s));
+                if (label.isEmpty()) ok = false;
+                if (d.length() > 0) d.append("\n");
+                d.append(store.name(s)).append(": ").append(label)
+                 .append(" source=")
+                 .append(e.source.isEmpty() ? "(none)" : e.source)
+                 .append(EngineProfiles.canRunHeadlessSlot(act, s)
+                     ? " migrated" : " legacy");
+            }
+            if (d.length() == 0) d.append("No named agents yet.");
+            complete(index, ok, d.toString());
+        }
+        private void stepReturnTarget(int index) {
+            java.util.List<String> stack = V47.navPush(
+                V47.navPush(
+                    new java.util.ArrayList<>(
+                        java.util.Collections.singletonList("slots")),
+                    "about"), "downloads");
+            boolean ok = "about".equals(V47.navBack(stack))
+                && "team:x".equals(V47.resolveReturn(
+                    "team:x", "slots", ""))
+                && "slots".equals(V47.resolveReturn(
+                    "bogus", "slots", ""));
+            complete(index, ok,
+                "settings>downloads back=about; approval return=team; "
+                + "stack=" + V47.navEncode(stack).replace("\n", ">"));
+        }
+        private void stepScheduledDue(int index) {
+            long now = System.currentTimeMillis();
+            boolean ok = V47.scheduledDue(now - 1000, now, "queued")
+                && !V47.scheduledDue(now + 60000, now, "queued")
+                && !V47.scheduledDue(now - 1000, now, "done");
+            int queued = 0;
+            try {
+                org.json.JSONArray jobs = teamStore.scheduled(teamId);
+                for (int i = 0; i < jobs.length(); i++) {
+                    org.json.JSONObject j = jobs.optJSONObject(i);
+                    if (j != null && "queued".equals(
+                            j.optString("status", "queued"))) queued++;
+                }
+            } catch (Throwable ignored) { }
+            complete(index, ok, "due logic ok; queued in this team="
+                + queued + "; timer runs while app open");
+        }
+        private void stepNotifySuppress(int index) {
+            boolean ok = V47.notifySuppress(true, true, false)
+                && V47.notifySuppress(true, false, false)
+                && !V47.notifySuppress(true, false, true)
+                && !V47.notifySuppress(false, false, false);
+            complete(index, ok,
+                "same-team foreground suppressed; finished foreground "
+                + "suppressed; blocked elsewhere still notifies");
+        }
+        private void stepSearchBudget(int index) {
+            new Thread(() -> {
+                long t0 = System.currentTimeMillis();
+                java.util.List<DataDb.Hit> hits =
+                    DataDb.get(act).search(act, "team", 10);
+                long took = System.currentTimeMillis() - t0;
+                int syncs = DataDb.get(act).syncCount();
+                ui.post(() -> complete(index,
+                    V47.searchWithinBudget(took, 3000),
+                    "search " + took + "ms hits=" + hits.size()
+                    + " mirrorSyncs=" + syncs
+                    + " (debounced, skip-unchanged)"));
+            }).start();
+        }
+
+        private void stepAgentLoadDry(int index) {
+            boolean ok = "https://muse.ai".equals(
+                    V47.restoreTarget("", true))
+                && "https://muse.ai".equals(
+                    V47.restoreTarget(null, true))
+                && "https://muse.ai/thread/abc".equals(
+                    V47.restoreTarget(
+                        "https://muse.ai/thread/abc", true))
+                && "https://muse.ai".equals(V47.restoreTarget(
+                    "https://muse.ai/thread/abc", false));
+            complete(index, ok,
+                "empty saved URL -> Muse home (blank-screen root); "
+                + "saved thread kept; restore off -> home. Dry.");
+        }
+        private void stepUsageStageDry(int index) {
+            long now = System.currentTimeMillis();
+            boolean ok = V47.usageBackoff(now - 60000, now, false)
+                && !V47.usageBackoff(now - 60000, now, true)
+                && !V47.usageBackoff(now - 31L * 60000, now, false);
+            StringBuilder d = new StringBuilder(
+                "auto backoff 30m, manual bypass; stage codes "
+                + "not-found@more/settings/usage");
+            for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+                if (!store.isNamedAgent(s)) continue;
+                UsageStore.Entry e = UsageStore.get(act, s);
+                d.append("\n").append(store.name(s))
+                 .append(": lastReject=")
+                 .append(e.lastReject.isEmpty()
+                     ? "(none)" : e.lastReject)
+                 .append(" attemptAgeMin=")
+                 .append(e.lastAttempt <= 0 ? -1
+                     : (now - e.lastAttempt) / 60000);
+            }
+            complete(index, ok, d.toString());
+        }
+        private void stepWarmCacheDry(int index) {
+            java.util.List<Integer> lru =
+                java.util.Arrays.asList(1, 2, 3, 4);
+            boolean ok = V49.warmCap(8192, false) == 3
+                && V49.warmCap(3072, false) == 2
+                && V49.warmCap(8192, true) == 2
+                && V49.warmEvictions(lru, 3, 4)
+                    .equals(java.util.Collections.singletonList(1))
+                && V49.warmEvictions(lru, 2, 1)
+                    .equals(java.util.Arrays.asList(2, 3))
+                && V49.warmReusable(1, 5, true, 1, 5)
+                && !V49.warmReusable(1, 5, true, 1, 6)
+                && !V49.warmReusable(1, 5, false, 1, 5);
+            complete(index, ok,
+                "cap 3 (2 low-RAM), LRU evict never visible, "
+                + "generation/content guard.\n"
+                + WarmAgentCache.stats()
+                + ". Live counters above (switchHit/Warming/Miss, "
+                + "preloads/preloadContent) are real this-process "
+                + "numbers; the cap/LRU checks are dry.");
+        }
+        private void stepUsageDrawerDry(int index) {
+            boolean ok = V49.STAGE_SETTINGS_SHEET.equals(
+                    V49.usageNextStage(V49.STAGE_DRAWER,
+                        "more", false, false))
+                && V49.STAGE_SETTINGS_SHEET.equals(
+                    V49.usageNextStage(V49.STAGE_SETTINGS_SHEET,
+                        "settings", false, false))
+                && V49.STAGE_USAGE_SCROLL.equals(
+                    V49.usageNextStage(V49.STAGE_SETTINGS_SHEET,
+                        "settings", true, false))
+                && V49.STAGE_PARSE.equals(
+                    V49.usageNextStage(V49.STAGE_USAGE_SCROLL,
+                        "scroll-sheet", true, true))
+                && "not-found@usage-scroll".equals(
+                    V49.usageFailCode(V49.STAGE_USAGE_SCROLL))
+                && V49.isChatCandidateText(
+                    "Assistant message: usage auto-refresh")
+                && !V49.isChatCandidateText(
+                    "Weekly limit resets on Dec 28 37% used")
+                && V49.usageParseAccepted(true, true, 37)
+                && !V49.usageParseAccepted(true, false, 37)
+                && V49.usageParseAccepted(false, false, 37);
+            StringBuilder d = new StringBuilder(
+                "drawer -> settings-sheet (wait sheet) -> "
+                + "usage-scroll (inside sheet) -> parse; chat "
+                + "candidates rejected; manual refresh headless, "
+                + "visible drawer untouched.");
+            for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+                if (!store.isNamedAgent(s)) continue;
+                UsageStore.Entry e = UsageStore.get(act, s);
+                d.append("\n").append(store.name(s))
+                 .append(": ").append(e.percentLabel())
+                 .append(" lastReject=")
+                 .append(e.lastReject.isEmpty()
+                     ? "(none)" : e.lastReject);
+            }
+            complete(index, ok, d.toString());
+        }
+        private void stepKeepWarmStaleDry(int index) {
+            long now = System.currentTimeMillis();
+            java.util.Set<Integer> warm =
+                new java.util.HashSet<>(
+                    java.util.Arrays.asList(1));
+            boolean ok = !V50.trimDropsWarm(
+                    V50.TRIM_RUNNING_MODERATE, false)
+                && !V50.trimDropsWarm(V50.TRIM_RUNNING_LOW, false)
+                && !V50.trimDropsWarm(V50.TRIM_UI_HIDDEN, false)
+                && !V50.trimDropsWarm(V50.TRIM_BACKGROUND, false)
+                && V50.trimDropsWarm(
+                    V50.TRIM_RUNNING_CRITICAL, false)
+                && V50.trimDropsWarm(V50.TRIM_MODERATE, false)
+                && V50.trimDropsWarm(V50.TRIM_COMPLETE, false)
+                && V50.trimDropsWarm(V50.TRIM_UI_HIDDEN, true)
+                && V50.PRELOAD_DELAY_MS <= 1000L
+                && V50.preloadNext(1, 3, 1, 0,
+                    java.util.Arrays.asList(1, 2), warm) == 2
+                && V50.preloadNext(1, 3, 1, 2,
+                    java.util.Arrays.asList(1, 2), warm) == 0
+                && V50.preloadNext(1, 2, 2, 0,
+                    java.util.Arrays.asList(1, 2), warm) == 0
+                && V50.SWITCH_HIT.equals(
+                    V50.switchOutcome(true, true))
+                && V50.SWITCH_WARMING.equals(
+                    V50.switchOutcome(true, false))
+                && V50.SWITCH_MISS.equals(
+                    V50.switchOutcome(false, false))
+                && !V50.switchShowsOverlay(V50.SWITCH_HIT)
+                && !V50.switchShowsOverlay(V50.SWITCH_WARMING)
+                && V50.switchShowsOverlay(V50.SWITCH_MISS)
+                && V50.rendererReloadAllowed(0, now)
+                && !V50.rendererReloadAllowed(now - 1000, now)
+                && V50.rendererReloadAllowed(now - 61000, now)
+                // 10h-stale + failed 5m ago: first foreground
+                // trigger bypasses backoff, repeat does not.
+                && V50.usageStaleTrigger(9, now - 10L * 3600000,
+                    now - 5L * 60000, now, true)
+                && !V50.usageStaleTrigger(9, now - 10L * 3600000,
+                    now - 5L * 60000, now, false)
+                && !V50.usageStaleTrigger(37, now - 16L * 60000,
+                    0, now, true);
+            StringBuilder d = new StringBuilder(
+                "trim keeps warm on moderate/UI-hidden/background, "
+                + "drops only severe/low-memory; preload immediate "
+                + "sequential cap-bounded; overlay only on miss, "
+                + "poster while warming; renderer reload once/min; "
+                + "stale>60m first-foreground bypasses backoff. "
+                + "Dry logic; live counters: "
+                + WarmAgentCache.stats());
+            for (int s = 1; s <= SlotStore.SLOT_COUNT; s++) {
+                if (!store.isNamedAgent(s)) continue;
+                UsageStore.Entry e = UsageStore.get(act, s);
+                d.append("\n").append(store.name(s)).append(": ")
+                 .append(V47.usageAgeLabel(e.percent, e.updated,
+                     now, UsageCoordinator.isUpdating(s),
+                     UsageCoordinator.lastFailed(s)))
+                 .append(" source=")
+                 .append(e.source.isEmpty() ? "(none)" : e.source)
+                 .append(" staleTriggerNow=")
+                 .append(V50.usageStaleTrigger(e.percent,
+                     e.updated, e.lastAttempt, now, true));
+            }
+            complete(index, ok, d.toString());
+        }
+        // ----- v51 step 29: download reliability -----
+        // Synthetic blob through the real chunk engine, an https
+        // download that must FAIL plainly (404, no silent hang),
+        // blob retry reset, policy routing/touch/dedupe, and the
+        // architecture counters. No chat file is touched.
+        private void stepDownloadReliability(int index) {
+            long now = System.currentTimeMillis();
+            boolean policy = DownloadPolicy.ROUTE_HTTPS_PROFILE.equals(
+                    DownloadPolicy.route("https://muse.ai/f.zip", true))
+                && DownloadPolicy.ROUTE_HTTPS_LEGACY.equals(
+                    DownloadPolicy.route("https://muse.ai/f.zip", false))
+                && DownloadPolicy.ROUTE_BLOB.equals(
+                    DownloadPolicy.route("blob:https://muse.ai/x", true))
+                && DownloadPolicy.ROUTE_FAIL.equals(
+                    DownloadPolicy.route("", true))
+                && DownloadPolicy.touchAccepted(now - 30000, now)
+                && !DownloadPolicy.touchAccepted(now - 120000, now)
+                && !DownloadPolicy.touchAccepted(0, now)
+                && DownloadPolicy.DEDUPE_SHOW_EXISTING.equals(
+                    DownloadPolicy.dedupeDecision("k", "k", now, now + 100))
+                && DownloadPolicy.DEDUPE_START.equals(
+                    DownloadPolicy.dedupeDecision("k", "k", now, now + 5000))
+                && DownloadPolicy.looksLikeFileUrl(
+                    "https://cdn.example.com/a/b.apk?sig=1")
+                && !DownloadPolicy.looksLikeFileUrl(
+                    "https://example.com/page")
+                && DownloadPolicy.looksLikeLoginPage(
+                    "text/html; charset=utf-8", "report.pdf", null)
+                && !DownloadPolicy.looksLikeLoginPage(
+                    "text/html", "page.html", null)
+                && "auth".equals(DownloadPolicy.httpFailCode(403))
+                && DownloadPolicy.feedbackOnTime(now, now + 400)
+                && !DownloadPolicy.feedbackOnTime(now, now + 900);
+            // Synthetic blob: chunk + done through real engine.
+            Downloads.Entry blob = Downloads.startBlob(act, 0,
+                "znode-selftest-blob.txt", "text/plain");
+            String payload = android.util.Base64.encodeToString(
+                "blob ok\n".getBytes(StandardCharsets.UTF_8),
+                android.util.Base64.NO_WRAP);
+            Downloads.blobChunk(act, blob.id, 0, 8, "text/plain",
+                payload);
+            Downloads.blobDone(act, blob.id);
+            Downloads.Entry blobCur = Downloads.get(act, blob.id);
+            boolean blobOk = blobCur != null
+                && "done".equals(blobCur.status)
+                && blobCur.downloaded == 8;
+            boolean resetOk = Downloads.resetBlob(act, blob.id);
+            Downloads.blobFail(act, blob.id,
+                DownloadPolicy.plainFailure("expired-blob", null));
+            Downloads.Entry retryCur = Downloads.get(act, blob.id);
+            final boolean retryOk = resetOk && retryCur != null
+                && "failed".equals(retryCur.status)
+                && !retryCur.error.isEmpty();
+            // https that must fail plainly and quickly (404 or
+            // offline network error — either is a visible failure,
+            // never a silent hang).
+            Downloads.Entry https = Downloads.startHttp(act, 0,
+                "https://muse.ai/znode-selftest-missing-404.zip",
+                null, null, "application/zip", -1,
+                "znode-selftest-missing-404.zip", false);
+            long deadline = System.currentTimeMillis() + 45000L;
+            Runnable[] poll = new Runnable[1];
+            poll[0] = () -> {
+                if (stopped || finished) return;
+                Downloads.Entry cur = Downloads.get(act, https.id);
+                boolean terminal = cur != null
+                    && !"downloading".equals(cur.status);
+                if (terminal
+                        || System.currentTimeMillis() > deadline) {
+                    if (!terminal) Downloads.requestCancel(act, https.id);
+                    boolean httpsOk = terminal
+                        && "failed".equals(cur.status)
+                        && !cur.error.isEmpty();
+                    complete(index, policy && blobOk && retryOk
+                            && httpsOk,
+                        "policy route/touch60s/dedupe-show/file-url/"
+                        + "login-page/auth/feedback500ms "
+                        + (policy ? "ok" : "FAIL")
+                        + "; synthetic blob "
+                        + (blobOk ? "done 8 B" : "FAIL")
+                        + "; retry reset+plain fail "
+                        + (retryOk ? "ok" : "FAIL")
+                        + "; https missing file "
+                        + (cur == null ? "no entry"
+                            : cur.status + ": "
+                                + excerpt(cur.error, 90))
+                        + "\ncounters " + Downloads.counters());
+                    return;
+                }
+                ui.postDelayed(poll[0], 500);
+            };
+            armTimeout(index, 50000, () ->
+                complete(index, false, "download reliability timed out"));
+            ui.postDelayed(poll[0], 400);
+        }
+
+
+        // ----- v52 step 30: download tap capture (dry) -----
+        // Synthetic tap types that were silent on v51: button/div
+        // file card (no href), aria download, anchor blob,
+        // window.open file, plain message mention (must ignore),
+        // watchdog fallback ladder, hashed diagnostics.
+        private void stepTapCaptureDry(int index) {
+            boolean card = TapCapture.DOWNLOAD_BUTTON.equals(
+                    TapCapture.classify("button", "", "",
+                        "", "znode-v52.apk 470 KB", "",
+                        false, true))
+                && TapCapture.DOWNLOAD_BUTTON.equals(
+                    TapCapture.classify("div", "button",
+                        "Download znode-v52.apk", "", "", "",
+                        false, true))
+                && TapCapture.DOWNLOAD_BUTTON.equals(
+                    TapCapture.classify("div", "",
+                        "Download file", "", "", "",
+                        false, false));
+            boolean links = TapCapture.FILE_LINK.equals(
+                    TapCapture.classify("a", "", "", "", "",
+                        "blob:https://muse.ai/x", false, true))
+                && TapCapture.FILE_LINK.equals(
+                    TapCapture.classify("a", "", "", "", "",
+                        "https://muse.ai/f/znode-v52.apk?sig=1",
+                        false, true))
+                && TapCapture.FILE_LINK.equals(
+                    TapCapture.classify("a", "", "", "", "",
+                        "https://muse.ai/f/1", true, true));
+            boolean ignore = TapCapture.IGNORE.equals(
+                    TapCapture.classify("button", "", "Send",
+                        "", "Send", "", false, true))
+                && TapCapture.IGNORE.equals(
+                    TapCapture.classify("div", "", "", "",
+                        "I sent znode-v52.apk earlier", "",
+                        false, false));
+            boolean open = TapCapture.interceptWindowOpen(
+                    "blob:https://muse.ai/x")
+                && TapCapture.interceptWindowOpen(
+                    "https://cdn.example.com/a.apk?sig=1")
+                && !TapCapture.interceptWindowOpen(
+                    "https://accounts.google.com/signin")
+                && !TapCapture.interceptWindowOpen(
+                    "https://muse.ai/thread/1");
+            long t0 = 1_000_000L;
+            boolean ladder = TapCapture.FALLBACK_WAIT.equals(
+                    TapCapture.fallbackAction(t0, t0 + 100,
+                        false, t0 + 20000))
+                && TapCapture.FALLBACK_WAIT.equals(
+                    TapCapture.fallbackAction(t0, 0, false,
+                        t0 + 1000))
+                && TapCapture.FALLBACK_RETRY.equals(
+                    TapCapture.fallbackAction(t0, 0, false,
+                        t0 + TapCapture.WATCHDOG_MS + 1))
+                && TapCapture.FALLBACK_BROWSER_COPY.equals(
+                    TapCapture.fallbackAction(t0, 0, true,
+                        t0 + TapCapture.WATCHDOG_MS + 1));
+            String line = TapCapture.stageLine(1, "click-main",
+                "BUTTON", "blob", "apk",
+                "Download znode-v52.apk", TapCapture.FILE_LINK);
+            boolean hashed = line.contains("labelHash=")
+                && !line.contains("znode-v52")
+                && "znode-v52.apk".equals(TapCapture.fileNameOf(
+                    "Download znode-v52.apk 470 KB"));
+            complete(index,
+                card && links && ignore && open && ladder && hashed,
+                "button/div card " + (card ? "ok" : "FAIL")
+                + "; anchor blob/https/download-attr "
+                + (links ? "ok" : "FAIL")
+                + "; send/message-mention ignored "
+                + (ignore ? "ok" : "FAIL")
+                + "; window.open file-only "
+                + (open ? "ok" : "FAIL")
+                + "; watchdog ladder " + (ladder ? "ok" : "FAIL")
+                + "; hashed log " + (hashed ? "ok" : "FAIL")
+                + "\nDry — tap a real file in chat: expect "
+                + "\u201cDownload tap detected\u201d + bubble, "
+                + "log \u201cdownload tap slot\u2026 verdict=\u201d");
+        }
+
+
+        // ----- v54 step 32: Sakuga contrast + motion gating -----
+        private void stepSakugaDry(int index) {
+            boolean contrast = V54.sakugaContrastOk()
+                && Theme.allPalettesOk();
+            boolean labels = "Sakuga \u00b7 Ocean Soda".equals(
+                    Theme.modeLabel(Theme.SAKUGA))
+                && Theme.SAKUGA.equals(
+                    Theme.normalizeMode("sakuga"))
+                && Theme.NORD.equals(Theme.resolveMode(
+                    Theme.SYSTEM, false))
+                && Theme.DARK.equals(Theme.resolveMode(
+                    Theme.SYSTEM, true));
+            boolean motion = V54.MOTION_FULL.equals(
+                    V54.sakugaMotion(true, false, false))
+                && V54.MOTION_PRESS_ONLY.equals(
+                    V54.sakugaMotion(true, true, false))
+                && V54.MOTION_PRESS_ONLY.equals(
+                    V54.sakugaMotion(true, false, true))
+                && V54.MOTION_NONE.equals(
+                    V54.sakugaMotion(false, false, false));
+            boolean targets = V54.touchTargetOk(48)
+                && !V54.touchTargetOk(40);
+            complete(index, contrast && labels && motion && targets,
+                "contrast " + V54.sakugaContrastReport()
+                + "\nwhite/coral fails (2.78) so coral badges use "
+                + "ink text; white/ocean 4.10 so ocean text fills "
+                + "use darkened #0277B6 (4.86). Exact tokens kept "
+                + "for dots/halftone/toggle."
+                + "\nlabel/System-resolve " + (labels ? "ok" : "FAIL")
+                + "; motion full/press-only " + (motion ? "ok" : "FAIL")
+                + "; touch>=48dp " + (targets ? "ok" : "FAIL")
+                + "; reduceEffects=" + Phase6.reduceEffects(act)
+                + " systemReduced=" + Theme.reducedMotion(act));
+        }
+
+        // ----- v54 step 33: visible usage parse/guided/dedupe -----
+        private void stepVisibleUsageDry(int index) {
+            boolean parse = V54.parseUsageLines(
+                    "Settings\nWeekly limit\n37% used\n"
+                    + "Resets Monday") == 37
+                && V54.parseUsageText(
+                    "Weekly usage 63% remaining") == 37
+                && V54.parseUsageText("50% off today") == -1
+                && V54.parseProgressbar("Weekly limit", "",
+                    "37% used", 37, 100, false) == 37
+                && V54.parseProgressbar("", "Weekly usage", "",
+                    1, 4, false) == 25
+                && V54.parseProgressbar("Loading", "", "",
+                    50, 100, false) == -1;
+            long t0 = 1_000_000L;
+            boolean dedupe = V54.shouldToastUsage(9, t0, 37,
+                    t0 + 1000, -1, 0)
+                && !V54.shouldToastUsage(37, t0, 37,
+                    t0 + 1000, 37, t0)
+                && !V54.shouldToastUsage(37, t0, 37,
+                    t0 + 60_000, -1, 0)
+                && V54.shouldToastUsage(37, t0, 37,
+                    t0 + V54.AGE_REFRESH_MS + 1, -1, 0);
+            boolean guided = V54.GUIDED_POLL.equals(
+                    V54.guidedAction(false, false, t0, t0 + 1000))
+                && V54.GUIDED_CAPTURED.equals(
+                    V54.guidedAction(true, false, t0, t0 + 1000))
+                && V54.GUIDED_TIMEOUT.equals(V54.guidedAction(
+                    false, false, t0, t0 + V54.GUIDED_TIMEOUT_MS))
+                && V54.GUIDED_CANCELLED.equals(
+                    V54.guidedAction(false, true, t0, t0 + 1000))
+                && V54.maySaveVisible(2, 2)
+                && !V54.maySaveVisible(2, 1);
+            boolean js = UsageNav.VISIBLE_JS.contains("progressbar")
+                && UsageNav.VISIBLE_JS.contains("labelHash=")
+                && !UsageNav.VISIBLE_JS.contains("location.pathname");
+            complete(index, parse && dedupe && guided && js,
+                "visible parse lines/remaining/progressbar "
+                + (parse ? "ok" : "FAIL")
+                + "; toast dedupe " + (dedupe ? "ok" : "FAIL")
+                + "; guided poll/capture/timeout/cancel+identity "
+                + (guided ? "ok" : "FAIL")
+                + "; JS progressbar+labelHash, no URL "
+                + (js ? "ok" : "FAIL")
+                + "\nDry \u2014 open agent, drawer \u2192 Settings "
+                + "\u2192 Weekly limit: expect toast \u201cname "
+                + "weekly usage: X% used \u00b7 just now\u201d and "
+                + "ring/badge update. Log: usage visible slot\u2026 "
+                + "inv \u2026 labelHash=");
+        }
+
+        // ----- v55 step 34: silent usage stage/viewport -----
+        private void stepSilentUsageDry(int index) {
+            boolean stage = V55.dryStageMachineOk();
+            boolean viewport = V55.silentViewportOk(1080, 2400,
+                    0f, 0, false, false)
+                && !V55.silentViewportOk(1080, 2400, 0f, 4,
+                    false, false)
+                && !V55.silentViewportOk(1, 1, 0f, 0, false,
+                    false);
+            boolean policy = V55.TRIGGER_SILENT.equals(
+                    V55.triggerPolicy(true, true, true, false,
+                        false))
+                && V55.TRIGGER_DEFER.equals(
+                    V55.triggerPolicy(false, false, true, false,
+                        false))
+                && V55.manualFallbackOffered(2)
+                && !V55.manualFallbackOffered(1);
+            boolean js = UsageNav.PROBE_JS.contains("visState")
+                && UsageNav.clickJs("more").contains("icon-menu")
+                && UsageNav.clickJs("drawer-scroll")
+                    .contains("drawer-scroll")
+                && UsageNav.closeJs().contains("backdrop")
+                && !UsageNav.closeJs().contains("location.pathname");
+            complete(index, stage && viewport && policy && js,
+                "silent stage drawer/settings/scroll/capture/"
+                + "close/restore+cancel/timeout "
+                + (stage ? "ok" : "FAIL")
+                + "; viewport alpha0/VISIBLE/exact-size, "
+                + "INVISIBLE+1px rejected "
+                + (viewport ? "ok" : "FAIL")
+                + "; typing/team manual=silent, stale-team=defer, "
+                + "manual fallback after 2 fails "
+                + (policy ? "ok" : "FAIL")
+                + "; JS probe vis/focus + icon-menu + "
+                + "drawer-scroll + backdrop close "
+                + (js ? "ok" : "FAIL")
+                + "\nsilent " + SilentUsage.counters()
+                + "\nDry — long-press agent > Refresh usage "
+                + "(silent): screen must NOT change; checking "
+                + "toast, then % toast. Log: usage silent "
+                + "slot\u2026 stage= inv \u2026 labelHash=");
+        }
+
+        // ----- v55 step 35: problem sweep dry -----
+        private void stepSweepDry(int index) {
+            boolean scenarios =
+                "onboard-add-agent".equals(
+                    V55.scenarioOutcome("fresh-install"))
+                && "silent-ok".equals(
+                    V55.scenarioOutcome("one-agent"))
+                && "silent-sequential-queue".equals(
+                    V55.scenarioOutcome("six-agents"))
+                && "warm-cap-reduced-silent-ok".equals(
+                    V55.scenarioOutcome("low-ram"))
+                && "plain-network-failure".equals(
+                    V55.scenarioOutcome("offline"))
+                && "plain-login-failure".equals(
+                    V55.scenarioOutcome("logged-out"))
+                && "blocked-no-record".equals(
+                    V55.scenarioOutcome("wrong-account"));
+            boolean backup = BackupData.validate(
+                    new JSONObject()).length() > 0
+                && V55.capText("abcdef", 3).equals("abc")
+                && V55.MAX_IMPORT_TEAMS == 100;
+            boolean identity = V55.usageIdentityBlocked(true,
+                    false, false, "javri", "furi")
+                && !V55.usageIdentityBlocked(true, false, true,
+                    "javri", "furi")
+                && !V55.usageIdentityBlocked(true, true, false,
+                    "javri", "furi");
+            boolean text = V55.minTextSp(10) == 12
+                && V55.minTextSp(14) == 14;
+            complete(index, scenarios && backup && identity
+                    && text,
+                "scenarios fresh/1/6/lowRAM/offline/logged-out/"
+                + "wrong-account " + (scenarios ? "ok" : "FAIL")
+                + "; backup caps/validate "
+                + (backup ? "ok" : "FAIL")
+                + "; wrong-account usage block, manual-name/"
+                + "override allowed " + (identity ? "ok" : "FAIL")
+                + "; min text 12sp " + (text ? "ok" : "FAIL")
+                + "\ncounters " + V55.counters()
+                + " silent " + SilentUsage.counters());
+        }
+
+        // ----- v56 steps 36-37 -----
+        private void stepSilentV56Dry(int index) {
+            boolean ok = V56.dryOk()
+                && UsageNav.locateJs("more").contains("__znodeLocate")
+                && UsageNav.OBSERVER_JS.contains("MutationObserver")
+                && UsageNav.PROBE_JS.contains("raf")
+                && !UsageNav.locateJs("settings")
+                    .contains("location.pathname");
+            complete(index, ok,
+                "roots: alpha0-behind occluded, untrusted JS tap, "
+                + "home vs thread, off-screen drawer row, no focus"
+                + (ok ? " ok" : " FAIL")
+                + "\nfix: on-top alpha0.01 pass-through, JS locates "
+                + "+ native trusted touch/swipe, thread URL, "
+                + "rAF/mutation probe " + V56.counters()
+                + "\nDry \u2014 long-press agent > Refresh usage "
+                + "(silent): screen unchanged, % toast, log "
+                + "\"usage silent\u2026 stage=click tap=true "
+                + "strategy=native-touch\" + raf ticking.");
+        }
+        private void stepQualityV56Dry(int index) {
+            boolean journeys = "native-touch-capture".equals(
+                    V56.journeyOutcome("usage-silent"))
+                && "install-over-logins-kept".equals(
+                    V56.journeyOutcome("existing-user"))
+                && "restore-nav-and-data".equals(
+                    V56.journeyOutcome("process-death"));
+            boolean ui = V56.uiPolishOk(48, 12)
+                && Theme.allPalettesOk();
+            boolean nav = "home".equals(V56.backTarget("agent"))
+                && "previous".equals(V56.backTarget("sheet"));
+            boolean ready = !V56.thousandsReady(false, 0, 0);
+            complete(index, journeys && ui && nav && ready,
+                "journeys fresh/existing/6/team/download/usage/"
+                + "offline/lock/death/swap " + (journeys ? "ok" : "FAIL")
+                + "; Dark/Nord/Sakuga contrast>=4.5 touch>=48dp "
+                + "text>=12sp " + (ui ? "ok" : "FAIL")
+                + "; back targets " + (nav ? "ok" : "FAIL")
+                + "; thousands-ready NOT claimed until phone "
+                + "silent proof " + (ready ? "ok" : "FAIL"));
+        }
+
+        // ----- v53 step 31: usage terminal feedback + arch -----
+        private void stepUsageTerminalDry(int index) {
+            boolean terminal = V53.terminalRequired(true)
+                && !V53.terminalRequired(false)
+                && V53.deadlineExceeded(1000, 1000
+                    + V53.MANUAL_DEADLINE_MS, true)
+                && "join-terminal".equals(
+                    V53.queueAction(true, false, true))
+                && "enqueue".equals(
+                    V53.queueAction(false, false, true));
+            boolean taxonomy = V53.ERR_NOT_FOUND.equals(
+                    V53.errorKind("not-found@usage-scroll"))
+                && V53.ERR_LOGIN.equals(V53.errorKind("login-wall"))
+                && V53.plainUsageFailure("furi",
+                    "not-found@usage-scroll").contains("Weekly limit")
+                && V53.plainUsageSuccess("javri", 37, "resets Dec 28")
+                    .contains("37% used");
+            boolean observed = V53.ACT_SCROLL_SHEET.equals(
+                    V53.usageAction(false, true, false, false, 0, 0))
+                && V53.ACT_CLICK_SETTINGS.equals(
+                    V53.usageAction(false, false, true, false, 0, 0))
+                && V53.ACT_OPEN_DRAWER.equals(
+                    V53.usageAction(false, false, false, false, 0, 0))
+                && V53.ACT_EXPAND_WEEKLY.equals(
+                    V53.usageAction(false, true, false, true, 2, 3))
+                && V53.scrapeAccepted(37, true, false, false)
+                && !V53.scrapeAccepted(37, false, false, false)
+                && !V53.scrapeAccepted(37, true, true, true);
+            NavigationStack nav = new NavigationStack();
+            nav.push("about"); nav.push("downloads");
+            boolean navOk = "about".equals(nav.back())
+                && nav.encode().contains("about");
+            boolean arch = IdentityCapture.maySave(1, 1)
+                && !IdentityCapture.maySave(1, 2)
+                && TeamJobCoordinator.callbackLive(3, 3, "t", "t",
+                    false)
+                && !TeamJobCoordinator.callbackLive(3, 4, "t", "t",
+                    false)
+                && BridgeHookBuilders.bridgeShimJs("tok")
+                    .contains("onDownloadTap")
+                && V53.inventoryHash("settings|weekly|").length() == 8;
+            complete(index, terminal && taxonomy && observed
+                    && navOk && arch,
+                "terminal exactly-once " + (terminal ? "ok" : "FAIL")
+                + "; plain failure/success "
+                + (taxonomy ? "ok" : "FAIL")
+                + "; observed sheet/drawer/scroll "
+                + (observed ? "ok" : "FAIL")
+                + "; NavigationStack " + (navOk ? "ok" : "FAIL")
+                + "; arch seams " + (arch ? "ok" : "FAIL")
+                + "\narch " + V53.archCounters()
+                + " usageCoord " + UsageCoordinator.counters()
+                + "\nDry — long-press agent > Refresh usage: expect "
+                + "success % toast OR failure dialog Retry/Open, "
+                + "never silence. Log: usage coord action=/inv "
+                + "labelHash=");
+        }
+
+        // ----- v57 step 38: Muse web interaction engine -----
+        private void stepMuseWebDry(int index) {
+            boolean ok = MuseWebEngine.dryOk()
+                && MuseWebEngine.OBSERVER_JS.contains("MutationObserver")
+                && BridgeHookBuilders.bridgeShimJs("tok")
+                    .contains("onMuseWebEvent")
+                && MuseWebEngine.notifyTitle(
+                    MuseWebEngine.EV_APPROVAL, "furi")
+                    .contains("approval")
+                && !MuseWebEngine.notifyBody(
+                    MuseWebEngine.EV_QUESTION).contains("http");
+            complete(index, ok,
+                "events streaming/done/question/approval/login/"
+                + "usage/download/identity/offline dedupe+"
+                + "generation " + (ok ? "ok" : "FAIL")
+                + "\ncounters " + MuseWebEngine.counters()
+                + "\nDry — ask an agent, leave the chat: question/"
+                + "approval/finished notify (generic text, tap = "
+                + "exact chat), never auto-approve. Log: muse-web "
+                + "event= slot gen= threadHash=");
+        }
+
+        // ----- v58 step 39: UI layout dry (badge/rail/font) -----
+        private void stepUiLayoutDry(int index) {
+            float fs = act.getResources().getConfiguration().fontScale;
+            boolean ok = V58.dryOk()
+                && V58.badgeFits(0.9f) && V58.badgeFits(1.0f)
+                && V58.badgeFits(1.15f) && V58.badgeFits(1.3f)
+                && V58.ringTextFits() && V58.badgeContrastOk()
+                && V58.layoutContractOk();
+            complete(index, ok,
+                "badge 0/9/49/100/--% one line in "
+                + V58.RAIL_W_DP + "dp rail at font 90/100/115/130% "
+                + "(this phone " + Math.round(fs * 100) + "%), "
+                + "cell h=" + V58.railCellHeightDp(fs, true)
+                + "dp, badge w100=" + V58.badgeWidthDp(100, true, fs)
+                + "dp, ring text fit, contrast pairs, touch>=48 "
+                + (ok ? "ok" : "FAIL")
+                + "\nDry — check rail: badge under pic, one line, "
+                + "pic not covered/cropped in Dark/Nord/Sakuga.");
         }
 
         // ----- step 10: activity monitor counts -----

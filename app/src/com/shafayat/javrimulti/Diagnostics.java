@@ -63,7 +63,24 @@ public final class Diagnostics {
     private static long lastEventAt = 0L;
     private static int suppressed = 0;
 
+    // v47: writes on one background thread so logging never blocks
+    // the UI thread (back-arrow path). Crashes stay synchronous.
+    private static final java.util.concurrent.ExecutorService WRITER =
+        java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            Thread th = new Thread(r, "znode-diagnostics");
+            th.setDaemon(true);
+            return th;
+        });
     public static void log(String event) {
+        if (event != null && event.startsWith("CRASH")) {
+            logSync(event);
+            return;
+        }
+        final String ev = event;
+        try { WRITER.execute(() -> logSync(ev)); }
+        catch (Throwable ignored) { logSync(ev); }
+    }
+    private static void logSync(String event) {
         try {
             if (event != null && event.length() > 4000
                     && !event.startsWith("CRASH")) {

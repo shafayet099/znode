@@ -64,6 +64,25 @@ public final class Downloads {
         Executors.newFixedThreadPool(2);
     private static final Map<String, BlobSession> BLOB_SESSIONS =
         new ConcurrentHashMap<>();
+    // v51 architecture counters (self-test + diagnostics):
+    // starts/done/failed/cancelled this process, so a silent
+    // download path shows up as starts != terminal outcomes.
+    private static final java.util.concurrent.atomic.AtomicInteger
+        COUNT_STARTS = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+        COUNT_DONE = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+        COUNT_FAILED = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+        COUNT_CANCELLED = new java.util.concurrent.atomic.AtomicInteger();
+    public static String counters() {
+        return "starts=" + COUNT_STARTS.get()
+            + " done=" + COUNT_DONE.get()
+            + " failed=" + COUNT_FAILED.get()
+            + " cancelled=" + COUNT_CANCELLED.get()
+            + " activeHttp=" + ACTIVE_HTTP.size()
+            + " activeBlob=" + BLOB_SESSIONS.size();
+    }
 
     public static final class Entry {
         public String id = "";
@@ -142,17 +161,24 @@ public final class Downloads {
 
     private interface Mutator { void apply(List<Entry> list); }
 
-    private static synchronized void mutate(Context ctx, Mutator m) {
+    private static synchronized boolean mutate(Context ctx, Mutator m) {
         File lockFile = new File(ctx.getFilesDir(), "downloads.lock");
         try (FileOutputStream fos = new FileOutputStream(lockFile, true);
              FileChannel ch = fos.getChannel();
              FileLock lock = ch.lock()) {
             List<Entry> list = readLocked(ctx);
             if (list == null) {
-                // v27 audit (critical): corrupt/truncated metadata must
-                // never be overwritten with a partial list.
-                Diagnostics.log("download meta unreadable; mutation skipped");
-                return;
+                // v51: corrupt meta previously made every new
+                // download invisible (mutation skipped forever).
+                // Quarantine the bad file under the lock and
+                // rebuild empty so entries show again.
+                File bad = new File(ctx.getFilesDir(),
+                    "downloads.json.corrupt-"
+                    + System.currentTimeMillis());
+                boolean moved = metaFile(ctx).renameTo(bad);
+                Diagnostics.log("download meta corrupt quarantined="
+                    + moved + " rebuilt=empty");
+                list = new ArrayList<>();
             }
             m.apply(list);
             pruneLocked(list);
@@ -172,8 +198,10 @@ public final class Downloads {
                 }
                 tmp.delete();
             }
+            return true;
         } catch (Throwable t) {
             Diagnostics.log("download meta failed: " + t);
+            return false;
         }
     }
 
@@ -252,9 +280,18 @@ public final class Downloads {
         new ConcurrentHashMap<>();
 
     public static void requestCancel(Context ctx, String id) {
+        // v51: immediate terminal UI; engine complete() is
+        // terminal-guarded so it cannot flip back.
         update(ctx, id, e -> {
-            if ("downloading".equals(e.status)) e.cancelRequested = true;
+            if ("downloading".equals(e.status)) {
+                e.cancelRequested = true;
+                e.status = "cancelled";
+                e.finished = System.currentTimeMillis();
+                e.updated = e.finished;
+            }
         });
+        Entry cur = get(ctx, id);
+        if (cur != null) notifyProgress(ctx, cur);
         HttpURLConnection conn = ACTIVE_HTTP.get(id);
         if (conn != null) {
             try { conn.disconnect(); } catch (Throwable ignored) { }
@@ -296,6 +333,12 @@ public final class Downloads {
                             cur.error = e.error;
                         }
                     });
+                    // v51: delete orphan MediaStore pending row.
+                    if (e.uri != null && e.uri.startsWith("content://")) {
+                        try { ctx.getContentResolver().delete(
+                            Uri.parse(e.uri), null, null); }
+                        catch (Throwable ignored) { }
+                    }
                     Diagnostics.log("download stale-swept name=" + e.name);
                     notifyProgress(ctx, e);
                 }
@@ -449,8 +492,18 @@ public final class Downloads {
                     if (real != null && !real.isEmpty()) e.name = real;
                 }
             } catch (Throwable ignored) { }
-            s.out = ctx.getContentResolver().openOutputStream(s.uri, "w");
-            if (s.out == null) throw new Exception("MediaStore open failed");
+            try {
+                s.out = ctx.getContentResolver().openOutputStream(s.uri, "w");
+            } catch (Exception ex) {
+                try { ctx.getContentResolver().delete(s.uri, null, null); }
+                catch (Throwable ignored) { }
+                throw ex;
+            }
+            if (s.out == null) {
+                try { ctx.getContentResolver().delete(s.uri, null, null); }
+                catch (Throwable ignored) { }
+                throw new Exception("MediaStore open failed");
+            }
         } else {
             File dir = new File(ctx.getExternalFilesDir(
                 Environment.DIRECTORY_DOWNLOADS), "znode");
@@ -462,6 +515,9 @@ public final class Downloads {
         }
         e.uri = s.uri.toString();
         e.path = s.file == null ? "" : s.file.getAbsolutePath();
+        // v51: persist sink URI immediately so process-death
+        // sweep can delete the pending orphan.
+        progress(ctx, e, true);
         return s;
     }
 
@@ -485,8 +541,13 @@ public final class Downloads {
                 ContentValues v = new ContentValues();
                 v.put(MediaStore.Downloads.IS_PENDING, 0);
                 try {
-                    ctx.getContentResolver().update(s.uri, v, null, null);
-                } catch (Throwable ignored) { }
+                    int n = ctx.getContentResolver().update(
+                        s.uri, v, null, null);
+                    if (n == 0) Diagnostics.log(
+                        "download sink publish update=0 uri-kept");
+                } catch (Throwable t) {
+                    Diagnostics.log("download sink publish failed: " + t);
+                }
             } else {
                 try {
                     ctx.getContentResolver().delete(s.uri, null, null);
@@ -514,6 +575,7 @@ public final class Downloads {
     }
 
     private static volatile boolean notifDeniedLogged = false;
+    private static volatile boolean notifAsked = false;
 
     /** v30: POST_NOTIFICATIONS was declared but never requested,
      *  so on Android 13+ download notifications silently never
@@ -528,6 +590,8 @@ public final class Downloads {
                     == android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 return;
             }
+            if (notifAsked) return;
+            notifAsked = true;
             ((android.app.Activity) ctx).requestPermissions(
                 new String[]{"android.permission.POST_NOTIFICATIONS"},
                 4711);
@@ -616,9 +680,11 @@ public final class Downloads {
         e.created = System.currentTimeMillis();
         e.updated = e.created;
         mutate(ctx, list -> list.add(e));
+        COUNT_STARTS.incrementAndGet();
         maybeRequestNotifPermission(ctx);
-        Diagnostics.log("download start slot" + slot + " scheme=" + scheme
-            + " name=" + e.name + " total=" + total);
+        Diagnostics.log(DownloadPolicy.stageLine(slot,
+            DownloadPolicy.STAGE_QUEUED, scheme, e.name,
+            "total=" + total));
         notifyProgress(ctx, e);
         return e;
     }
@@ -626,6 +692,7 @@ public final class Downloads {
     private static void progress(Context ctx, Entry e, boolean force) {
         e.updated = System.currentTimeMillis();
         update(ctx, e.id, cur -> {
+            if (!"downloading".equals(cur.status)) return;
             cur.downloaded = e.downloaded;
             cur.total = e.total;
             cur.name = e.name;
@@ -643,7 +710,13 @@ public final class Downloads {
         e.finished = System.currentTimeMillis();
         e.updated = e.finished;
         e.error = error == null ? "" : error;
+        boolean[] applied = {false};
         update(ctx, e.id, cur -> {
+            // v51 terminal guard: cancelled/done/failed never
+            // resurrects or flips from a late engine callback.
+            if (!"downloading".equals(cur.status)
+                    && !cur.status.equals(e.status)) return;
+            applied[0] = true;
             cur.status = e.status;
             cur.finished = e.finished;
             cur.updated = e.updated;
@@ -655,10 +728,18 @@ public final class Downloads {
             cur.uri = e.uri;
             cur.path = e.path;
         });
-        Diagnostics.log("download " + status + " slot" + e.slot
-            + " scheme=" + e.scheme + " name=" + e.name
-            + " size=" + e.downloaded
-            + (e.error.isEmpty() ? "" : " error=" + e.error));
+        if (!applied[0]) {
+            Diagnostics.log("download complete ignored terminal name="
+                + e.name + " wanted=" + status);
+            return;
+        }
+        if ("done".equals(status)) COUNT_DONE.incrementAndGet();
+        else if ("cancelled".equals(status))
+            COUNT_CANCELLED.incrementAndGet();
+        else COUNT_FAILED.incrementAndGet();
+        Diagnostics.log(DownloadPolicy.stageLine(e.slot, status,
+            e.scheme, e.name, "size=" + e.downloaded
+            + (e.error.isEmpty() ? "" : " error=" + e.error)));
         notifyProgress(ctx, e);
     }
 
@@ -705,6 +786,22 @@ public final class Downloads {
      * cookies — and must not touch CookieManager from the main
      * process, which has no WebView data-directory suffix.
      */
+    /** v47 profile download: explicit cookie header captured from
+     *  the agent's own profile (sent only to muse.ai hosts). */
+    public static Entry startHttpProfile(Context ctx, int slot,
+            String url, String userAgent, String contentDisposition,
+            String mime, long len, String nameHint, String cookie) {
+        String name = nameHint;
+        if (name == null || name.isEmpty())
+            name = nameFromDisposition(contentDisposition);
+        if (name == null || name.isEmpty())
+            name = URLUtil.guessFileName(url, contentDisposition, mime);
+        Entry e = newEntry(ctx, slot, "https", name, mime, len);
+        POOL.execute(() -> downloadHttp(ctx, e, url, userAgent,
+            true, cookie == null ? "" : cookie));
+        return e;
+    }
+
     public static Entry startHttp(Context ctx, int slot, String url,
                                   String userAgent, String contentDisposition,
                                   String mime, long len, String nameHint,
@@ -730,6 +827,13 @@ public final class Downloads {
     private static void downloadHttp(Context ctx, Entry e, String url,
                                      String userAgent,
                                      boolean sendCookies) {
+        downloadHttp(ctx, e, url, userAgent, sendCookies, null);
+    }
+
+    private static void downloadHttp(Context ctx, Entry e, String url,
+                                     String userAgent,
+                                     boolean sendCookies,
+                                     String cookieOverride) {
         Sink sink = null;
         try {
             String current = url;
@@ -747,8 +851,10 @@ public final class Downloads {
                 // CDN URL; only send cookies that belong to that host).
                 // Public update downloads skip cookies entirely (v29).
                 if (sendCookies) try {
-                    String cookies = CookieManager.getInstance()
-                        .getCookie(current);
+                    String cookies = cookieOverride != null
+                        ? (EngineProfiles.isMuseHttps(current)
+                            ? cookieOverride : null)
+                        : CookieManager.getInstance().getCookie(current);
                     if (cookies != null && !cookies.isEmpty()) {
                         conn.setRequestProperty("Cookie", cookies);
                     }
@@ -758,11 +864,20 @@ public final class Downloads {
                     String loc = conn.getHeaderField("Location");
                     conn.disconnect();
                     if (loc == null) throw new Exception("redirect without location");
-                    current = new URL(new URL(current), loc).toString();
+                    String next = new URL(new URL(current), loc).toString();
+                    if (current.startsWith("https://")
+                            && next.startsWith("http://"))
+                        throw new Exception(
+                            "blocked insecure redirect");
+                    current = next;
                     continue;
                 }
                 if (code < 200 || code >= 300) {
-                    throw new Exception("server returned " + code);
+                    // v51 plain code: 401/403 = wrong cookie jar /
+                    // expired session, named honestly for retry.
+                    throw new Exception(DownloadPolicy.plainFailure(
+                        DownloadPolicy.httpFailCode(code),
+                        "server returned " + code));
                 }
                 break;
             }
@@ -783,6 +898,16 @@ public final class Downloads {
             if (e.total > MAX_BYTES) {
                 throw new Exception("file larger than 100 MB limit");
             }
+            // v51: a 200 text/html for a non-html file is a
+            // login/error page, not the file. Fail honestly
+            // instead of saving it as "done".
+            if (DownloadPolicy.looksLikeLoginPage(ct, e.name, null)) {
+                throw new Exception(DownloadPolicy.plainFailure(
+                    "auth", null));
+            }
+            Diagnostics.log(DownloadPolicy.stageLine(e.slot,
+                DownloadPolicy.STAGE_FETCHING, e.scheme, e.name,
+                "total=" + e.total));
             sink = openSink(ctx, e);
             progress(ctx, e, true);
             try (InputStream in = conn.getInputStream()) {
@@ -990,15 +1115,17 @@ public final class Downloads {
         }
     }
 
-    /** v27: fail blob sessions with no chunk for 90s (renderer/page
-     *  died). Called from bubble/main polls. */
+    /** v27: fail blob sessions with no chunk for 45s (v51:
+     *  was 90s — a dead page left the bubble spinning too long;
+     *  real chunk streams gap far below this). Called from
+     *  bubble/main polls. */
     public static void sweepStaleBlobs(Context ctx) {
         long now = System.currentTimeMillis();
         for (java.util.Map.Entry<String, BlobSession> en
                 : BLOB_SESSIONS.entrySet()) {
-            if (now - en.getValue().lastActivity > 90000L) {
+            if (now - en.getValue().lastActivity > 45000L) {
                 blobFail(ctx, en.getKey(),
-                    "download stalled (page closed?) — tap Retry");
+                    DownloadPolicy.plainFailure("stalled", null));
             }
         }
     }
@@ -1043,6 +1170,31 @@ public final class Downloads {
         Diagnostics.log("download layer slot" + e.slot
             + " scheme=https name=" + e.name + " via=alt-link");
         POOL.execute(() -> downloadHttp(ctx, e, url, userAgent));
+        return true;
+    }
+
+    /** v51: alt-https layer with the agent profile's cookies
+     *  (convertToHttp's shared-jar path is legacy-slot only). */
+    public static boolean convertToHttpProfile(Context ctx, String id,
+            String url, String userAgent, String cookie) {
+        Entry e = get(ctx, id);
+        if (e == null) return false;
+        killBlobSession(ctx, id);
+        e.scheme = "https"; e.status = "downloading"; e.error = "";
+        e.downloaded = 0; e.total = -1; e.finished = 0;
+        e.cancelRequested = false;
+        e.updated = System.currentTimeMillis();
+        update(ctx, id, cur -> {
+            cur.scheme = "https"; cur.status = "downloading";
+            cur.error = ""; cur.downloaded = 0; cur.total = -1;
+            cur.finished = 0; cur.cancelRequested = false;
+            cur.updated = e.updated;
+        });
+        Diagnostics.log(DownloadPolicy.stageLine(e.slot,
+            DownloadPolicy.STAGE_FETCHING, "https", e.name,
+            "via=alt-link-profile"));
+        POOL.execute(() -> downloadHttp(ctx, e, url, userAgent,
+            true, cookie == null ? "" : cookie));
         return true;
     }
 
@@ -1107,6 +1259,8 @@ public final class Downloads {
             // before any install prompt. Other apps' APKs keep the
             // old behaviour (Android asks, user decides).
             final android.net.Uri openUri = uri;
+            // v51: immediate feedback; verify hashes whole file.
+            TopToast.show(act, "Checking APK\u2026");
             UpdateCheck.verifyAsync(act, openUri, e.path, null,
                 e.updateSha256, v -> {
                     if (act.isFinishing() || act.isDestroyed()) return;

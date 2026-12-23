@@ -56,7 +56,28 @@ public final class UsageStore {
         return new File(ctx.getFilesDir(), "usage.json");
     }
 
+    // v47 cache: rail/home read usage per agent per rebuild; the
+    // file only changes on record/attempt. Keyed by mtime+length.
+    private static JSONObject cachedRoot;
+    private static String cachedKey = "";
     private static JSONObject readRoot(Context ctx) {
+        try {
+            File cf = file(ctx);
+            String key = cf.lastModified() + "|" + cf.length();
+            synchronized (UsageStore.class) {
+                if (cachedRoot != null && key.equals(cachedKey))
+                    return cachedRoot;
+            }
+            JSONObject fresh = readRootUncached(ctx);
+            synchronized (UsageStore.class) {
+                cachedRoot = fresh; cachedKey = key;
+            }
+            return fresh;
+        } catch (Throwable t) {
+            return new JSONObject();
+        }
+    }
+    private static JSONObject readRootUncached(Context ctx) {
         try {
             File f = file(ctx);
             if (!f.exists() || f.length() == 0 || f.length() > 512 * 1024) {
@@ -110,6 +131,9 @@ public final class UsageStore {
                 return;
             }
             m.apply(root);
+            synchronized (UsageStore.class) {
+                cachedRoot = null; cachedKey = "";
+            }
             File tmp = new File(ctx.getFilesDir(),
                 "usage.json." + android.os.Process.myPid() + ".tmp");
             try (FileOutputStream out = new FileOutputStream(tmp)) {
@@ -136,6 +160,21 @@ public final class UsageStore {
         mutate(ctx, root -> {
             JSONObject slots = root.optJSONObject("slots");
             if (slots != null) slots.remove(String.valueOf(slot));
+        });
+    }
+
+    /** v47: usage belongs to the account; profile swap swaps it. */
+    public static void swapSlots(Context ctx, int a, int b) {
+        if (a == b) return;
+        mutate(ctx, root -> {
+            JSONObject slots = root.optJSONObject("slots");
+            if (slots == null) return;
+            JSONObject sa = slots.optJSONObject(String.valueOf(a));
+            JSONObject sb = slots.optJSONObject(String.valueOf(b));
+            if (sb == null) slots.remove(String.valueOf(a));
+            else slots.put(String.valueOf(a), sb);
+            if (sa == null) slots.remove(String.valueOf(b));
+            else slots.put(String.valueOf(b), sa);
         });
     }
 
